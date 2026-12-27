@@ -1,0 +1,293 @@
+"""SQLite task queue: post, claim, complete and cancel tasks."""
+
+import json
+import os
+import sqlite3
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
+DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
+MAX_LIST_LIMIT = 100
+WEBHOOK_TIMEOUT_SECONDS = 5
+SUMMARY_COLUMNS = "id, title, repo, status, worker_id, updated_at"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    recipe TEXT NOT NULL,
+    base_ref TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    worker_id TEXT NOT NULL DEFAULT '',
+    patch TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    checks_passed INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    cancel_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+class BridgeError(Exception):
+    """A rejected task operation, safe to show to the caller."""
+
+
+def default_db_path() -> Path:
+    return Path.home() / ".local" / "share" / "mcp-agent-bridge" / "bridge.db"
+
+
+def db_path() -> Path:
+    configured = os.environ.get("MCP_AGENT_BRIDGE_DB", "").strip()
+    return Path(configured).expanduser() if configured else default_db_path()
+
+
+def max_patch_bytes() -> int:
+    configured = os.environ.get("MCP_AGENT_BRIDGE_MAX_PATCH_BYTES", "").strip()
+    if not configured:
+        return DEFAULT_MAX_PATCH_BYTES
+    try:
+        limit = int(configured)
+    except ValueError as err:
+        raise BridgeError("MCP_AGENT_BRIDGE_MAX_PATCH_BYTES must be a positive integer") from err
+    if limit < 1:
+        raise BridgeError("MCP_AGENT_BRIDGE_MAX_PATCH_BYTES must be a positive integer")
+    return limit
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def require_text(label: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BridgeError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
+def optional_text(label: str, value: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise BridgeError(f"{label} must be a string")
+    return value
+
+
+def require_task_id(task_id: int) -> int:
+    if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id < 1:
+        raise BridgeError("task_id must be a positive integer")
+    return task_id
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    path = path or db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA busy_timeout=5000")
+    migrate(connection)
+    return connection
+
+
+def migrate(connection: sqlite3.Connection) -> None:
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version >= 1:
+        return
+    connection.executescript(SCHEMA)
+    connection.execute("PRAGMA user_version = 1")
+    connection.commit()
+
+
+@contextmanager
+def open_db(path: Path | None = None):
+    connection = connect(path)
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def row_to_task(row: sqlite3.Row) -> dict:
+    task = dict(row)
+    if task["checks_passed"] is not None:
+        task["checks_passed"] = bool(task["checks_passed"])
+    return task
+
+
+def load_task(connection: sqlite3.Connection, task_id: int) -> dict:
+    row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise BridgeError(f"task {task_id} not found")
+    return row_to_task(row)
+
+
+def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by: str = "") -> dict:
+    title = require_text("title", title)
+    repo = require_text("repo", repo)
+    recipe = require_text("recipe", recipe)
+    base_ref = optional_text("base_ref", base_ref).strip()
+    created_by = optional_text("created_by", created_by).strip()
+    timestamp = now_iso()
+    with open_db() as connection:
+        cursor = connection.execute(
+            """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (title, repo, recipe, base_ref, created_by, timestamp, timestamp),
+        )
+        return {"id": cursor.lastrowid, "status": "pending"}
+
+
+def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
+    status = optional_text("status", status).strip()
+    if status and status not in STATUSES:
+        raise BridgeError(f"unknown status {status!r}; choose one of {', '.join(STATUSES)}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise BridgeError("limit must be a positive integer")
+    limit = min(limit, MAX_LIST_LIMIT)
+    query = f"SELECT {SUMMARY_COLUMNS} FROM tasks"
+    params: tuple = ()
+    if status:
+        query += " WHERE status = ?"
+        params = (status,)
+    query += " ORDER BY id DESC LIMIT ?"
+    with open_db() as connection:
+        rows = connection.execute(query, (*params, limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_task(task_id: int) -> dict:
+    task_id = require_task_id(task_id)
+    with open_db() as connection:
+        return load_task(connection, task_id)
+
+
+def claim_task(task_id: int, worker_id: str) -> dict:
+    task_id = require_task_id(task_id)
+    worker_id = require_text("worker_id", worker_id)
+    timestamp = now_iso()
+    with open_db() as connection:
+        cursor = connection.execute(
+            """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?
+               WHERE id = ? AND status = 'pending'""",
+            (worker_id, timestamp, task_id),
+        )
+        if cursor.rowcount == 1:
+            return load_task(connection, task_id)
+        task = load_task(connection, task_id)
+        raise BridgeError(f"task {task_id} is {task['status']}, not pending")
+
+
+def check_patch_size(patch: str) -> str:
+    patch = optional_text("patch", patch)
+    size = len(patch.encode("utf-8"))
+    limit = max_patch_bytes()
+    if size > limit:
+        raise BridgeError(f"patch is {size} bytes; limit is {limit} bytes")
+    return patch
+
+
+def completion_status(checks_passed: bool, error: str) -> str:
+    if error or not checks_passed:
+        return "failed"
+    return "completed"
+
+
+def complete_task(task_id: int, worker_id: str, patch: str = "", summary: str = "",
+                  checks_passed: bool = True, error: str = "") -> dict:
+    task_id = require_task_id(task_id)
+    worker_id = require_text("worker_id", worker_id)
+    patch = check_patch_size(patch)
+    summary = optional_text("summary", summary)
+    error = optional_text("error", error)
+    if not isinstance(checks_passed, bool):
+        raise BridgeError("checks_passed must be a boolean")
+    status = completion_status(checks_passed, error.strip())
+    timestamp = now_iso()
+    with open_db() as connection:
+        cursor = connection.execute(
+            """UPDATE tasks SET status = ?, patch = ?, summary = ?, checks_passed = ?, error = ?, updated_at = ?
+               WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
+            (status, patch, summary, int(checks_passed), error, timestamp, task_id, worker_id),
+        )
+        if cursor.rowcount != 1:
+            reject_completion(connection, task_id, worker_id)
+        task = load_task(connection, task_id)
+    task["webhook_status"] = deliver_webhook(task)
+    return task
+
+
+def reject_completion(connection: sqlite3.Connection, task_id: int, worker_id: str) -> None:
+    task = load_task(connection, task_id)
+    if task["status"] != "claimed":
+        raise BridgeError(f"task {task_id} is {task['status']}, not claimed")
+    raise BridgeError(f"task {task_id} is claimed by another worker")
+
+
+def cancel_task(task_id: int, reason: str = "") -> dict:
+    task_id = require_task_id(task_id)
+    reason = optional_text("reason", reason)
+    timestamp = now_iso()
+    with open_db() as connection:
+        cursor = connection.execute(
+            """UPDATE tasks SET status = 'canceled', cancel_reason = ?, updated_at = ?
+               WHERE id = ? AND status IN ('pending', 'claimed')""",
+            (reason, timestamp, task_id),
+        )
+        if cursor.rowcount == 1:
+            return load_task(connection, task_id)
+        task = load_task(connection, task_id)
+        raise BridgeError(f"task {task_id} is {task['status']} and cannot be canceled")
+
+
+def webhook_url() -> str:
+    return os.environ.get("MCP_AGENT_BRIDGE_WEBHOOK_URL", "").strip()
+
+
+def is_http_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def deliver_webhook(task: dict) -> str:
+    url = webhook_url()
+    if not url:
+        return "disabled"
+    if not is_http_url(url):
+        return "invalid_url"
+    payload = {
+        "id": task["id"],
+        "title": task["title"],
+        "repo": task["repo"],
+        "status": task["status"],
+        "worker_id": task["worker_id"],
+        "summary": task["summary"],
+        "checks_passed": task["checks_passed"],
+        "error": task["error"],
+    }
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("MCP_AGENT_BRIDGE_WEBHOOK_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=WEBHOOK_TIMEOUT_SECONDS) as response:
+            if 200 <= response.status < 300:
+                return "delivered"
+            return f"failed: HTTP {response.status}"
+    except urllib.error.HTTPError as err:
+        return f"failed: HTTP {err.code}"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return "failed"
