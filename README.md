@@ -34,6 +34,21 @@ uvx --from git+https://github.com/totszwai/mcp-agent-bridge mcp-agent-bridge
 
 A webhook failure does not fail `complete_task`. The result includes `webhook_status`: `disabled`, `delivered`, `invalid_url`, or `failed`.
 
+## mcpserve example
+
+Add this to `mcpserve`'s `config.toml` (swap `/data/bridge.db` for any writable path on your host):
+
+```toml
+[[mcp]]
+name = "bridge"
+command = "uvx"
+args = ["--refresh-package", "mcp-agent-bridge", "--from", "git+https://github.com/totszwai/mcp-agent-bridge", "mcp-agent-bridge"]
+env = { MCP_AGENT_BRIDGE_DB = "/data/bridge.db" }
+enabled = true
+```
+
+Add `MCP_AGENT_BRIDGE_WEBHOOK_URL` (and optionally `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN`) inside `env` to receive completion webhooks.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
