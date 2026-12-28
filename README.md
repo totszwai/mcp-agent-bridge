@@ -18,8 +18,10 @@ Only the worker that claimed a task can complete it. A second claim of the same 
 Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uvx --from git+https://github.com/totszwai/mcp-agent-bridge mcp-agent-bridge
+uvx --from https://github.com/totszwai/mcp-agent-bridge/archive/refs/heads/main.tar.gz mcp-agent-bridge
 ```
+
+The tarball URL avoids a `uvx` / git object-format mismatch on SHA-256 repos.
 
 `python -m agent_bridge` does the same. It speaks MCP over stdio.
 
@@ -50,7 +52,7 @@ Add this to `mcpserve`'s `config.toml` (swap `/data/bridge.db` for any writable 
 [[mcp]]
 name = "bridge"
 command = "uvx"
-args = ["--refresh-package", "mcp-agent-bridge", "--from", "git+https://github.com/totszwai/mcp-agent-bridge", "mcp-agent-bridge"]
+args = ["--refresh-package", "mcp-agent-bridge", "--from", "https://github.com/totszwai/mcp-agent-bridge/archive/refs/heads/main.tar.gz", "mcp-agent-bridge"]
 env = { MCP_AGENT_BRIDGE_DB = "/data/bridge.db" }
 enabled = true
 ```
