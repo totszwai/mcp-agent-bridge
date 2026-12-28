@@ -30,7 +30,9 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     def claim_task(task_id: int, worker_id: str) -> dict:
-        """Claim a pending task for worker_id. Fails if the task is not pending, so only one worker can claim it."""
+        """Claim a pending task for worker_id. Fails if the task is not pending, so only one worker can claim it.
+        If the worker hits an unresolvable error, blocker, or refusal while working on a claimed task, it should stop
+        immediately and report it via complete_task with checks_passed=False and error set, instead of leaving the task claimed."""
         return call_store(store.claim_task, task_id, worker_id)
 
     @mcp.tool()
@@ -38,7 +40,9 @@ def build_server() -> MCPServer:
                       checks_passed: bool = True, error: str = "") -> dict:
         """Finish a claimed task. worker_id must be the worker that claimed it. Stores the git patch and summary.
         The task becomes failed when error is non-empty or checks_passed is false, otherwise completed.
-        Returns the task plus webhook_status (disabled, delivered, invalid_url, or failed)."""
+        Returns the task plus webhook_status (disabled, delivered, invalid_url, or failed).
+        On any unresolvable error, blocker, or refusal, stop immediately and call complete_task with checks_passed=False
+        and the exact reason in error, rather than retrying or abandoning the task in claimed state."""
         return call_store(store.complete_task, task_id, worker_id, patch, summary, checks_passed, error)
 
     @mcp.tool()
