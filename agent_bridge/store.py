@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import sqlite3
 import urllib.error
 import urllib.request
@@ -39,6 +40,27 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 class BridgeError(Exception):
     """A rejected task operation, safe to show to the caller."""
+
+
+MAX_LOG_FIELD_CHARS = 120
+
+
+def log_field(value: object) -> str:
+    """Make a value safe for one log line: drop control characters and truncate."""
+    text = " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
+    if len(text) > MAX_LOG_FIELD_CHARS:
+        return text[:MAX_LOG_FIELD_CHARS - 3] + "..."
+    return text
+
+
+def log_event(event: str, task: dict, **fields: object) -> None:
+    """Write one lifecycle line to stderr (stdout carries MCP JSON-RPC). Never raises."""
+    parts = [f"[bridge] {event} #{task['id']}"]
+    parts += [f"{name}={log_field(value)}" for name, value in fields.items()]
+    try:
+        print(" ".join(parts), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def default_db_path() -> Path:
@@ -147,7 +169,9 @@ def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by
                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
             (title, repo, recipe, base_ref, created_by, timestamp, timestamp),
         )
-        return {"id": cursor.lastrowid, "status": "pending"}
+        task_id = cursor.lastrowid
+    log_event("queued", {"id": task_id}, repo=repo, by=created_by, title=title)
+    return {"id": task_id, "status": "pending"}
 
 
 def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
@@ -190,10 +214,12 @@ def claim_task(task_id: int, worker_id: str) -> dict:
                WHERE id = ? AND status = 'pending'""",
             (worker_id, timestamp, task_id),
         )
-        if cursor.rowcount == 1:
-            return load_task(connection, task_id)
+        if cursor.rowcount != 1:
+            task = load_task(connection, task_id)
+            raise BridgeError(f"task {task_id} is {task['status']}, not pending")
         task = load_task(connection, task_id)
-        raise BridgeError(f"task {task_id} is {task['status']}, not pending")
+    log_event("claimed", task, worker=worker_id, repo=task["repo"], title=task["title"])
+    return task
 
 
 def check_patch_size(patch: str) -> str:
@@ -232,6 +258,12 @@ def complete_task(task_id: int, worker_id: str, patch: str = "", summary: str = 
             reject_completion(connection, task_id, worker_id)
         task = load_task(connection, task_id)
     task["webhook_status"] = deliver_webhook(task)
+    if task["status"] == "failed":
+        log_event("failed", task, worker=worker_id, repo=task["repo"],
+                  error=task["error"] or "checks_passed=false", webhook=task["webhook_status"])
+    else:
+        log_event("completed", task, worker=worker_id, repo=task["repo"],
+                  checks_passed=str(task["checks_passed"]).lower(), webhook=task["webhook_status"])
     return task
 
 
@@ -252,10 +284,12 @@ def cancel_task(task_id: int, reason: str = "") -> dict:
                WHERE id = ? AND status IN ('pending', 'claimed')""",
             (reason, timestamp, task_id),
         )
-        if cursor.rowcount == 1:
-            return load_task(connection, task_id)
+        if cursor.rowcount != 1:
+            task = load_task(connection, task_id)
+            raise BridgeError(f"task {task_id} is {task['status']} and cannot be canceled")
         task = load_task(connection, task_id)
-        raise BridgeError(f"task {task_id} is {task['status']} and cannot be canceled")
+    log_event("canceled", task, repo=task["repo"], reason=reason)
+    return task
 
 
 def webhook_url() -> str:
