@@ -168,6 +168,12 @@ def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def count_pending() -> int:
+    with open_db() as connection:
+        row = connection.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending'").fetchone()
+    return int(row[0])
+
+
 def get_task(task_id: int) -> dict:
     task_id = require_task_id(task_id)
     with open_db() as connection:

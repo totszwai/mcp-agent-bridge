@@ -31,8 +31,16 @@ uvx --from git+https://github.com/totszwai/mcp-agent-bridge mcp-agent-bridge
 | `MCP_AGENT_BRIDGE_MAX_PATCH_BYTES` | `2097152` | largest patch `complete_task` accepts |
 | `MCP_AGENT_BRIDGE_WEBHOOK_URL` | unset | optional `http` or `https` URL posted when a task completes or fails |
 | `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN` | unset | optional bearer token sent with the webhook |
+| `MCP_AGENT_BRIDGE_STATUS_PORT` | unset | port for the read-only status endpoint below; unset or empty disables it |
+| `MCP_AGENT_BRIDGE_STATUS_HOST` | `127.0.0.1` | bind address for the status endpoint; use `0.0.0.0` in containers |
 
 A webhook failure does not fail `complete_task`. The result includes `webhook_status`: `disabled`, `delivered`, `invalid_url`, or `failed`.
+
+## Status endpoint
+
+Set `MCP_AGENT_BRIDGE_STATUS_PORT` to a valid port (1-65535) to also serve a tiny read-only HTTP endpoint alongside the stdio MCP server. It is off by default; an invalid port value stops startup with an error. `MCP_AGENT_BRIDGE_STATUS_HOST` sets the bind address and defaults to `127.0.0.1`; set it to `0.0.0.0` in containers so a reverse proxy or port mapping can reach it.
+
+`GET /pending-tasks` (or `GET /`, for path-stripping reverse proxies) returns `200` with `Content-Type: application/json` and a body like `{"pending": 2}`: the number of tasks with status `pending`. Nothing else is exposed, never titles, recipes or patches, so a credential-free poller can watch for work without holding any MCP token. Other paths return `404` and non-GET methods return `405`.
 
 ## mcpserve example
 
