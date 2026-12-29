@@ -33,6 +33,7 @@ The tarball URL avoids a `uvx` / git object-format mismatch on SHA-256 repos.
 | `MCP_AGENT_BRIDGE_DB` | `~/.local/share/mcp-agent-bridge/bridge.db` | SQLite file; parent folders are created |
 | `MCP_AGENT_BRIDGE_MAX_PATCH_BYTES` | `2097152` | largest patch `complete_task` accepts |
 | `MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC` | `7200` | seconds a task may stay `claimed` before it goes back to `pending` (checked when tasks are listed, claimed, or counted); `0` or empty disables this |
+| `MCP_AGENT_BRIDGE_STALE_SEC` | `900` | seconds after which a `claimed` task is counted as `stale` on the status endpoint (flag only, nothing is released); `0` or empty keeps `stale` at 0 |
 | `MCP_AGENT_BRIDGE_WEBHOOK_URL` | unset | optional `http` or `https` URL posted when a task completes or fails |
 | `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN` | unset | optional bearer token sent with the webhook |
 | `MCP_AGENT_BRIDGE_STATUS_PORT` | unset | port for the read-only status endpoint below; unset or empty disables it |
@@ -44,7 +45,7 @@ A webhook failure does not fail `complete_task`. The result includes `webhook_st
 
 Set `MCP_AGENT_BRIDGE_STATUS_PORT` to a valid port (1-65535) to also serve a tiny read-only HTTP endpoint alongside the stdio MCP server. It is off by default; an invalid port value stops startup with an error. `MCP_AGENT_BRIDGE_STATUS_HOST` sets the bind address and defaults to `127.0.0.1`; set it to `0.0.0.0` in containers so a reverse proxy or port mapping can reach it.
 
-`GET /pending-tasks` (or `GET /`, for path-stripping reverse proxies) returns `200` with `Content-Type: application/json` and a body like `{"pending": 2}`: the number of tasks with status `pending`. Nothing else is exposed, never titles, recipes or patches, so a credential-free poller can watch for work without holding any MCP token. Other paths return `404` and non-GET methods return `405`.
+`GET /pending-tasks` (or `GET /`, for path-stripping reverse proxies) returns `200` with `Content-Type: application/json` and a body like `{"pending": 2, "claimed": 1, "stale": 1}`: `pending` and `claimed` are the numbers of tasks with those statuses, and `stale` is the number of `claimed` tasks older than `MCP_AGENT_BRIDGE_STALE_SEC` (timed from `updated_at` when `claimed_at` is empty). Claims past the claim timeout are released back to `pending` before counting. Nothing else is exposed, never titles, recipes, repos, worker ids or patches, so a credential-free poller can watch for work without holding any MCP token. When `stale > 0`, a worker should call `list_tasks(status="claimed")` and, for each stale task it claimed but is no longer actively working on, call `release_task` and then claim it again or report it. Other paths return `404` and non-GET methods return `405`.
 
 ## mcpserve example
 

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
 DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
 DEFAULT_CLAIM_TIMEOUT_SEC = 7200
+DEFAULT_STALE_SEC = 900
 MAX_LIST_LIMIT = 100
 WEBHOOK_TIMEOUT_SECONDS = 5
 SUMMARY_COLUMNS = "id, title, repo, status, worker_id, updated_at"
@@ -184,20 +185,34 @@ def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by
     return {"id": task_id, "status": "pending"}
 
 
-def claim_timeout_seconds() -> int:
-    configured = os.environ.get("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC")
+def env_seconds(name: str, default: int) -> int:
+    """Read a non-negative seconds setting; unset uses default, empty means 0."""
+    configured = os.environ.get(name)
     if configured is None:
-        return DEFAULT_CLAIM_TIMEOUT_SEC
+        return default
     configured = configured.strip()
     if not configured:
         return 0
     try:
         seconds = int(configured)
     except ValueError as err:
-        raise BridgeError("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC must be a non-negative integer") from err
+        raise BridgeError(f"{name} must be a non-negative integer") from err
     if seconds < 0:
-        raise BridgeError("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC must be a non-negative integer")
+        raise BridgeError(f"{name} must be a non-negative integer")
     return seconds
+
+
+def claim_timeout_seconds() -> int:
+    return env_seconds("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC", DEFAULT_CLAIM_TIMEOUT_SEC)
+
+
+def stale_seconds() -> int:
+    return env_seconds("MCP_AGENT_BRIDGE_STALE_SEC", DEFAULT_STALE_SEC)
+
+
+def age_cutoff(seconds: int) -> str:
+    """ISO timestamp seconds ago, comparable with the stored claimed_at/updated_at values."""
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).replace(microsecond=0).isoformat()
 
 
 def release_stale_claims(connection: sqlite3.Connection) -> None:
@@ -205,7 +220,7 @@ def release_stale_claims(connection: sqlite3.Connection) -> None:
     timeout = claim_timeout_seconds()
     if timeout <= 0:
         return
-    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout)).replace(microsecond=0).isoformat()
+    cutoff = age_cutoff(timeout)
     stale = connection.execute(
         """SELECT id, worker_id FROM tasks
            WHERE status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?""",
@@ -241,11 +256,25 @@ def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def count_pending() -> int:
+def status_counts() -> dict:
+    """Counts for the status endpoint: pending, claimed, and claimed tasks older than the stale threshold.
+
+    The stale count is a flag only; it never releases anything.
+    """
     with open_db() as connection:
         release_stale_claims(connection)
-        row = connection.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending'").fetchone()
-    return int(row[0])
+        counts = {
+            status: connection.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (status,)).fetchone()[0]
+            for status in ("pending", "claimed")
+        }
+        stale_after = stale_seconds()
+        counts["stale"] = 0
+        if stale_after > 0:
+            counts["stale"] = connection.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?",
+                (age_cutoff(stale_after),),
+            ).fetchone()[0]
+    return counts
 
 
 def get_task(task_id: int) -> dict:
