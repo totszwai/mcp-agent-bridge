@@ -1,7 +1,7 @@
-"""Optional read-only HTTP status endpoint: GET /pending-tasks returns {"pending": n}.
+"""Optional read-only HTTP status endpoint: GET /pending-tasks returns {"pending": n, "claimed": n, "stale": n}.
 
-Off unless MCP_AGENT_BRIDGE_STATUS_PORT is set. Exposes only the pending
-count, never titles, recipes or patches, so credential-free pollers can watch
+Off unless MCP_AGENT_BRIDGE_STATUS_PORT is set. Exposes only counts,
+never titles, recipes or patches, so credential-free pollers can watch
 for work without holding the MCP token.
 """
 
@@ -39,7 +39,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         if urlparse(self.path).path not in STATUS_PATHS:
             self.send_error(404)
             return
-        body = json.dumps({"pending": store.count_pending()}).encode("utf-8")
+        body = json.dumps(store.status_counts()).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

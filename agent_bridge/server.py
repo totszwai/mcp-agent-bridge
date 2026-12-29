@@ -50,7 +50,8 @@ def build_server() -> MCPServer:
         """Hand a claimed task back to pending with the same id, clearing worker_id and claimed_at.
         Only claimed tasks can be released; if worker_id is given it must be the worker that claimed it.
         Workers that give up on a task they can't finish should prefer complete_task with error;
-        release_task is for handing a task back untouched so another attempt can claim it."""
+        release_task is for handing a task back untouched so another attempt can claim it.
+        When the status endpoint reports stale > 0, check your claimed tasks and release any you are no longer working on."""
         return call_store(store.release_task, task_id, worker_id, reason)
 
     @mcp.tool()

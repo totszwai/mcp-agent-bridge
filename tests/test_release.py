@@ -105,7 +105,7 @@ def test_pending_count_releases_stale_claims(db, monkeypatch):
     store.post_task("Stale", "example/app", "Do it")
     store.claim_task(1, "worker-a")
     backdate(db, 1, ago(120))
-    assert store.count_pending() == 1
+    assert store.status_counts()["pending"] == 1
 
 
 def test_claim_releases_stale_claim_first(db, monkeypatch):
@@ -134,7 +134,7 @@ def test_timeout_disabled(db, monkeypatch, value):
     store.claim_task(1, "worker-a")
     backdate(db, 1, ago(10 * 24 * 3600))
     assert store.list_tasks()[0]["status"] == "claimed"
-    assert store.count_pending() == 0
+    assert store.status_counts()["pending"] == 0
 
 
 def test_legacy_null_claimed_at_uses_updated_at(db, monkeypatch):
