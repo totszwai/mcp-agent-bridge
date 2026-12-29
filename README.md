@@ -9,6 +9,7 @@ A stdio MCP server that lets agents hand tasks to each other. An architect posts
 | `get_task(task_id)` | full task, including recipe, patch, summary, checks and timestamps |
 | `claim_task(task_id, worker_id)` | atomically move `pending` to `claimed` |
 | `complete_task(task_id, worker_id, patch?, summary?, checks_passed?, error?)` | store the patch; `completed`, or `failed` if `error` is set or `checks_passed` is false |
+| `release_task(task_id, worker_id?, reason?)` | hand a `claimed` task back to `pending` with the same id; if `worker_id` is given it must be the claimer |
 | `cancel_task(task_id, reason?)` | cancel a `pending` or `claimed` task |
 
 Only the worker that claimed a task can complete it. A second claim of the same task is rejected.
@@ -31,6 +32,7 @@ The tarball URL avoids a `uvx` / git object-format mismatch on SHA-256 repos.
 | --- | --- | --- |
 | `MCP_AGENT_BRIDGE_DB` | `~/.local/share/mcp-agent-bridge/bridge.db` | SQLite file; parent folders are created |
 | `MCP_AGENT_BRIDGE_MAX_PATCH_BYTES` | `2097152` | largest patch `complete_task` accepts |
+| `MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC` | `7200` | seconds a task may stay `claimed` before it goes back to `pending` (checked when tasks are listed, claimed, or counted); `0` or empty disables this |
 | `MCP_AGENT_BRIDGE_WEBHOOK_URL` | unset | optional `http` or `https` URL posted when a task completes or fails |
 | `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN` | unset | optional bearer token sent with the webhook |
 | `MCP_AGENT_BRIDGE_STATUS_PORT` | unset | port for the read-only status endpoint below; unset or empty disables it |
