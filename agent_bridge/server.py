@@ -46,6 +46,14 @@ def build_server() -> MCPServer:
         return call_store(store.complete_task, task_id, worker_id, patch, summary, checks_passed, error)
 
     @mcp.tool()
+    def release_task(task_id: int, worker_id: str = "", reason: str = "") -> dict:
+        """Hand a claimed task back to pending with the same id, clearing worker_id and claimed_at.
+        Only claimed tasks can be released; if worker_id is given it must be the worker that claimed it.
+        Workers that give up on a task they can't finish should prefer complete_task with error;
+        release_task is for handing a task back untouched so another attempt can claim it."""
+        return call_store(store.release_task, task_id, worker_id, reason)
+
+    @mcp.tool()
     def cancel_task(task_id: int, reason: str = "") -> dict:
         """Cancel a pending or claimed task."""
         return call_store(store.cancel_task, task_id, reason)

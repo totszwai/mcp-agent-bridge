@@ -7,12 +7,13 @@ import sqlite3
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
 DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
+DEFAULT_CLAIM_TIMEOUT_SEC = 7200
 MAX_LIST_LIMIT = 100
 WEBHOOK_TIMEOUT_SECONDS = 5
 SUMMARY_COLUMNS = "id, title, repo, status, worker_id, updated_at"
@@ -33,7 +34,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     error TEXT NOT NULL DEFAULT '',
     cancel_reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    claimed_at TEXT
 );
 """
 
@@ -122,10 +124,18 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
 
 def migrate(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 1:
+    if version >= 2:
         return
-    connection.executescript(SCHEMA)
-    connection.execute("PRAGMA user_version = 1")
+    if version < 1:
+        connection.executescript(SCHEMA)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+    if "claimed_at" not in columns:
+        try:
+            connection.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
+        except sqlite3.OperationalError as err:
+            if "duplicate column" not in str(err):
+                raise
+    connection.execute("PRAGMA user_version = 2")
     connection.commit()
 
 
@@ -174,6 +184,44 @@ def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by
     return {"id": task_id, "status": "pending"}
 
 
+def claim_timeout_seconds() -> int:
+    configured = os.environ.get("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC")
+    if configured is None:
+        return DEFAULT_CLAIM_TIMEOUT_SEC
+    configured = configured.strip()
+    if not configured:
+        return 0
+    try:
+        seconds = int(configured)
+    except ValueError as err:
+        raise BridgeError("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC must be a non-negative integer") from err
+    if seconds < 0:
+        raise BridgeError("MCP_AGENT_BRIDGE_CLAIM_TIMEOUT_SEC must be a non-negative integer")
+    return seconds
+
+
+def release_stale_claims(connection: sqlite3.Connection) -> None:
+    """Put claimed tasks older than the claim timeout back to pending."""
+    timeout = claim_timeout_seconds()
+    if timeout <= 0:
+        return
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout)).replace(microsecond=0).isoformat()
+    stale = connection.execute(
+        """SELECT id, worker_id FROM tasks
+           WHERE status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?""",
+        (cutoff,),
+    ).fetchall()
+    timestamp = now_iso()
+    for row in stale:
+        cursor = connection.execute(
+            """UPDATE tasks SET status = 'pending', worker_id = '', claimed_at = NULL, updated_at = ?
+               WHERE id = ? AND status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?""",
+            (timestamp, row["id"], cutoff),
+        )
+        if cursor.rowcount == 1:
+            log_event("released", {"id": row["id"]}, worker=row["worker_id"], reason="claim timeout")
+
+
 def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
     status = optional_text("status", status).strip()
     if status and status not in STATUSES:
@@ -188,12 +236,14 @@ def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
         params = (status,)
     query += " ORDER BY id DESC LIMIT ?"
     with open_db() as connection:
+        release_stale_claims(connection)
         rows = connection.execute(query, (*params, limit)).fetchall()
     return [dict(row) for row in rows]
 
 
 def count_pending() -> int:
     with open_db() as connection:
+        release_stale_claims(connection)
         row = connection.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending'").fetchone()
     return int(row[0])
 
@@ -209,16 +259,46 @@ def claim_task(task_id: int, worker_id: str) -> dict:
     worker_id = require_text("worker_id", worker_id)
     timestamp = now_iso()
     with open_db() as connection:
+        release_stale_claims(connection)
         cursor = connection.execute(
-            """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?
+            """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?, claimed_at = ?
                WHERE id = ? AND status = 'pending'""",
-            (worker_id, timestamp, task_id),
+            (worker_id, timestamp, timestamp, task_id),
         )
         if cursor.rowcount != 1:
             task = load_task(connection, task_id)
             raise BridgeError(f"task {task_id} is {task['status']}, not pending")
         task = load_task(connection, task_id)
     log_event("claimed", task, worker=worker_id, repo=task["repo"], title=task["title"])
+    return task
+
+
+def release_task(task_id: int, worker_id: str = "", reason: str = "") -> dict:
+    """Hand a claimed task back to pending, untouched, so another attempt can claim it.
+
+    Workers that give up on a task they can't finish should prefer complete_task with error;
+    release_task is for handing a task back untouched so another attempt can claim it.
+    """
+    task_id = require_task_id(task_id)
+    worker_id = optional_text("worker_id", worker_id).strip()
+    reason = optional_text("reason", reason)
+    timestamp = now_iso()
+    with open_db() as connection:
+        task = load_task(connection, task_id)
+        if task["status"] != "claimed":
+            raise BridgeError(f"task {task_id} is {task['status']}, not claimed")
+        if worker_id and worker_id != task["worker_id"]:
+            raise BridgeError(f"task {task_id} is claimed by another worker")
+        claimer = task["worker_id"]
+        cursor = connection.execute(
+            """UPDATE tasks SET status = 'pending', worker_id = '', claimed_at = NULL, updated_at = ?
+               WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
+            (timestamp, task_id, claimer),
+        )
+        if cursor.rowcount != 1:
+            raise BridgeError(f"task {task_id} is no longer claimed")
+        task = load_task(connection, task_id)
+    log_event("released", task, worker=claimer, reason=reason)
     return task
 
 
