@@ -12,12 +12,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
+KINDS = ("code", "review")
 DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
 DEFAULT_CLAIM_TIMEOUT_SEC = 7200
 DEFAULT_STALE_SEC = 900
 MAX_LIST_LIMIT = 100
 WEBHOOK_TIMEOUT_SECONDS = 5
-SUMMARY_COLUMNS = "id, title, repo, status, worker_id, updated_at"
+SUMMARY_COLUMNS = "id, title, repo, kind, status, worker_id, updated_at"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     recipe TEXT NOT NULL,
     base_ref TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'code',
     status TEXT NOT NULL,
     worker_id TEXT NOT NULL DEFAULT '',
     patch TEXT NOT NULL DEFAULT '',
@@ -123,20 +125,27 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return connection
 
 
+def add_column(connection: sqlite3.Connection, name: str, definition: str) -> None:
+    """Add a tasks column if it is missing; tolerates another process adding it first."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+    if name in columns:
+        return
+    try:
+        connection.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+    except sqlite3.OperationalError as err:
+        if "duplicate column" not in str(err):
+            raise
+
+
 def migrate(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 2:
+    if version >= 3:
         return
     if version < 1:
         connection.executescript(SCHEMA)
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
-    if "claimed_at" not in columns:
-        try:
-            connection.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
-        except sqlite3.OperationalError as err:
-            if "duplicate column" not in str(err):
-                raise
-    connection.execute("PRAGMA user_version = 2")
+    add_column(connection, "claimed_at", "TEXT")
+    add_column(connection, "kind", "TEXT NOT NULL DEFAULT 'code'")
+    connection.execute("PRAGMA user_version = 3")
     connection.commit()
 
 
@@ -167,18 +176,26 @@ def load_task(connection: sqlite3.Connection, task_id: int) -> dict:
     return row_to_task(row)
 
 
-def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by: str = "") -> dict:
+def require_kind(kind: str) -> str:
+    kind = optional_text("kind", kind).strip() or "code"
+    if kind not in KINDS:
+        raise BridgeError(f"unknown kind {kind!r}; choose one of {', '.join(KINDS)}")
+    return kind
+
+
+def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by: str = "", kind: str = "code") -> dict:
     title = require_text("title", title)
     repo = require_text("repo", repo)
     recipe = require_text("recipe", recipe)
     base_ref = optional_text("base_ref", base_ref).strip()
     created_by = optional_text("created_by", created_by).strip()
+    kind = require_kind(kind)
     timestamp = now_iso()
     with open_db() as connection:
         cursor = connection.execute(
-            """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
-            (title, repo, recipe, base_ref, created_by, timestamp, timestamp),
+            """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, kind, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (title, repo, recipe, base_ref, created_by, kind, timestamp, timestamp),
         )
         task_id = cursor.lastrowid
     log_event("queued", {"id": task_id}, repo=repo, by=created_by, title=title)
@@ -237,18 +254,21 @@ def release_stale_claims(connection: sqlite3.Connection) -> None:
             log_event("released", {"id": row["id"]}, worker=row["worker_id"], reason="claim timeout")
 
 
-def list_tasks(status: str = "", limit: int = 20) -> list[dict]:
+def list_tasks(status: str = "", limit: int = 20, kind: str = "") -> list[dict]:
     status = optional_text("status", status).strip()
     if status and status not in STATUSES:
         raise BridgeError(f"unknown status {status!r}; choose one of {', '.join(STATUSES)}")
+    kind = optional_text("kind", kind).strip()
+    if kind and kind not in KINDS:
+        raise BridgeError(f"unknown kind {kind!r}; choose one of {', '.join(KINDS)}")
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise BridgeError("limit must be a positive integer")
     limit = min(limit, MAX_LIST_LIMIT)
     query = f"SELECT {SUMMARY_COLUMNS} FROM tasks"
-    params: tuple = ()
-    if status:
-        query += " WHERE status = ?"
-        params = (status,)
+    filters = [(column, value) for column, value in (("status", status), ("kind", kind)) if value]
+    params = tuple(value for _, value in filters)
+    if filters:
+        query += " WHERE " + " AND ".join(f"{column} = ?" for column, _ in filters)
     query += " ORDER BY id DESC LIMIT ?"
     with open_db() as connection:
         release_stale_claims(connection)
@@ -420,6 +440,7 @@ def deliver_webhook(task: dict) -> str:
         "id": task["id"],
         "title": task["title"],
         "repo": task["repo"],
+        "kind": task["kind"],
         "status": task["status"],
         "worker_id": task["worker_id"],
         "summary": task["summary"],
