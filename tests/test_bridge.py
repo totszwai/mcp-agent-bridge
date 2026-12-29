@@ -41,7 +41,7 @@ def test_full_lifecycle(db):
     assert db.is_file()
 
     listed = call(mcp, "list_tasks")
-    assert listed == [{"id": 1, "title": "Add login", "repo": "example/app", "status": "pending",
+    assert listed == [{"id": 1, "title": "Add login", "repo": "example/app", "kind": "code", "status": "pending",
                        "worker_id": "", "updated_at": listed[0]["updated_at"]}]
     assert "recipe" not in listed[0]
 

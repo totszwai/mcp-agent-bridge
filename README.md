@@ -4,8 +4,8 @@ A stdio MCP server that lets agents hand tasks to each other. An architect posts
 
 | Tool | Does |
 | ---- | ---- |
-| `post_task(title, repo, recipe, base_ref?, created_by?)` | create a `pending` task, returns `{id, status}` |
-| `list_tasks(status?, limit?)` | newest tasks as `{id, title, repo, status, worker_id, updated_at}` |
+| `post_task(title, repo, recipe, base_ref?, created_by?, kind?)` | create a `pending` task, returns `{id, status}`; `kind` is `code` (default) or `review` |
+| `list_tasks(status?, limit?, kind?)` | newest tasks as `{id, title, repo, kind, status, worker_id, updated_at}`; `kind` filters by `code` or `review` |
 | `get_task(task_id)` | full task, including recipe, patch, summary, checks and timestamps |
 | `claim_task(task_id, worker_id)` | atomically move `pending` to `claimed` |
 | `complete_task(task_id, worker_id, patch?, summary?, checks_passed?, error?)` | store the patch; `completed`, or `failed` if `error` is set or `checks_passed` is false |
@@ -13,6 +13,17 @@ A stdio MCP server that lets agents hand tasks to each other. An architect posts
 | `cancel_task(task_id, reason?)` | cancel a `pending` or `claimed` task |
 
 Only the worker that claimed a task can complete it. A second claim of the same task is rejected.
+
+## Task kinds
+
+Every task has a `kind`: `code` (the default, so existing callers are unchanged) or `review`. It is returned by `get_task`, `list_tasks` and `claim_task`, and included as `kind` in the completion webhook payload. Existing databases are migrated on startup and their tasks become `code`.
+
+A `review` task asks the worker to review a story instead of writing code:
+
+- `repo` holds the story name (for example `epic-mech-adventure`) instead of a git repository.
+- `recipe` is the review brief. It should state the scope (book, chapter or scene ids) and what to check (for example continuity, pacing, character voice, reading level).
+- The worker does not clone anything or run any code. It reads the story only through the `storyboard` MCP tools (`list_outline`, `get_entity` with `include_body`, `search`, `get_changes` or `list_unreviewed`), and leaves feedback with `add_note` anchored to the scene or chapter ids, using `author="muse"`. It never edits prose or fields.
+- The worker finishes with `complete_task`, leaving `patch` empty and putting a concise review summary in `summary`: overall verdict, top issues by severity, and the note ids created. On failure it reports through `complete_task` with `checks_passed=false` and the reason in `error`.
 
 ## Install and run
 
