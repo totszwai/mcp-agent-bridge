@@ -20,6 +20,7 @@ KINDS = ("code", "review", "device", "device-pairing")
 DEVICE_KINDS = ("device", "device-pairing")
 PAIRING_TTL_SECONDS = 300
 PAIRING_COMPLETION_GRACE_SECONDS = 120
+PAIRING_CODE_MAX_ATTEMPTS = 5
 PAIRING_CODE_PATTERN = re.compile(r"[A-Za-z0-9]{4,12}")
 SECRET_TASK_FIELDS = ("pairing_code_hash", "claim_secret_hash")
 DEVICE_ID_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     expires_at TEXT,
     pairing_code_hash TEXT,
     claim_secret_hash TEXT,
+    pairing_code_attempts INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     worker_id TEXT NOT NULL DEFAULT '',
     patch TEXT NOT NULL DEFAULT '',
@@ -167,7 +169,7 @@ CREATE TABLE IF NOT EXISTS devices (
 
 def migrate(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 5:
+    if version >= 6:
         return
     if version < 1:
         connection.executescript(SCHEMA)
@@ -177,8 +179,9 @@ def migrate(connection: sqlite3.Connection) -> None:
     add_column(connection, "expires_at", "TEXT")
     add_column(connection, "pairing_code_hash", "TEXT")
     add_column(connection, "claim_secret_hash", "TEXT")
+    add_column(connection, "pairing_code_attempts", "INTEGER NOT NULL DEFAULT 0")
     connection.executescript(DEVICES_SCHEMA)
-    connection.execute("PRAGMA user_version = 5")
+    connection.execute("PRAGMA user_version = 6")
     connection.commit()
 
 
@@ -492,12 +495,17 @@ def complete_task(task_id: int, worker_id: str, patch: str = "", summary: str = 
     with open_db() as connection:
         task = load_task_internal(connection, task_id)
         if task["kind"] == "device-pairing":
-            # Any failure below rejects the completion, leaves the task
-            # claimed, and registers nothing (the transaction rolls back).
+            # Any failure below rejects the completion and registers nothing.
+            # The one exception is a wrong pairing code: its attempt count
+            # (and, at the limit, the failed job) is committed before raising,
+            # or the code could be brute-forced inside the expiry window.
+            if task["status"] != "claimed":
+                raise BridgeError(f"task {task_id} is {task['status']}, not claimed")
             check_pairing_completion(task, claim_secret)
             if status == "completed":
                 device = parse_pairing_summary(summary)
-                check_pairing_code(task, device.pop("pairing_code"))
+                if not pairing_code_matches(task, device.pop("pairing_code")):
+                    reject_wrong_pairing_code(connection, task, worker_id, timestamp)
                 register_device(connection, device, timestamp)
                 # The typed code must not sit in task history.
                 summary = json.dumps(device)
@@ -539,11 +547,44 @@ def check_pairing_completion(task: dict, claim_secret: str) -> None:
         raise BridgeError("claim_secret does not match this pairing claim")
 
 
-def check_pairing_code(task: dict, pairing_code: str) -> None:
+def pairing_code_matches(task: dict, pairing_code: str) -> bool:
     stored = task["pairing_code_hash"] or ""
     salt, _, expected = stored.partition("$")
-    if not expected or not hmac.compare_digest(hash_secret(salt, pairing_code), expected):
-        raise BridgeError("pairing_code does not match this pairing job")
+    return bool(expected) and hmac.compare_digest(hash_secret(salt, pairing_code), expected)
+
+
+def reject_wrong_pairing_code(connection: sqlite3.Connection, task: dict,
+                              worker_id: str, timestamp: str) -> None:
+    """Count a wrong pairing code, then raise. Only reached after the claim
+    secret matched, so a caller without the secret cannot burn attempts.
+    Commits before raising: open_db would otherwise roll the count back."""
+    cursor = connection.execute(
+        """UPDATE tasks SET pairing_code_attempts = pairing_code_attempts + 1, updated_at = ?
+           WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
+        (timestamp, task["id"], worker_id),
+    )
+    if cursor.rowcount != 1:
+        reject_completion(connection, task["id"], worker_id)
+    attempts = connection.execute(
+        "SELECT pairing_code_attempts FROM tasks WHERE id = ?", (task["id"],)).fetchone()[0]
+    if attempts >= PAIRING_CODE_MAX_ATTEMPTS:
+        connection.execute(
+            """UPDATE tasks SET status = 'failed', checks_passed = 0,
+                   error = 'pairing_code attempt limit reached', claim_secret_hash = NULL,
+                   updated_at = ?
+               WHERE id = ?""",
+            (timestamp, task["id"]),
+        )
+        connection.commit()
+        log_event("failed", task, worker=worker_id, error="pairing_code attempt limit reached")
+        raise BridgeError(
+            "pairing_code does not match this pairing job; attempt limit reached, "
+            "pairing job failed — post a new pairing job")
+    connection.commit()
+    remaining = PAIRING_CODE_MAX_ATTEMPTS - attempts
+    raise BridgeError(
+        f"pairing_code does not match this pairing job; {remaining} "
+        f"{'attempt' if remaining == 1 else 'attempts'} remaining")
 
 
 def parse_pairing_summary(summary: str) -> dict:

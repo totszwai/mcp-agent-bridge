@@ -64,7 +64,12 @@ Pairing flow:
    capability strings, no extra fields), scrubs the typed code from the
    stored summary, and registers the device. Any failure rejects the
    completion and registers nothing; completing with `error` set (user
-   declined) also registers nothing. Pairing only creates **new** devices:
+   declined) also registers nothing. Wrong pairing codes are counted
+   (only once the claim secret has matched, so nobody else can burn the
+   budget): the error says how many attempts remain, and after 5 wrong
+   codes the pairing job is marked `failed`, its claim secret is cleared,
+   and even the right code is then rejected — post a new pairing job.
+   That keeps a 6-digit code from being brute-forced inside the window. Pairing only creates **new** devices:
    an existing `device_id` is rejected, so pairing can never take over or
    un-revoke a device.
 4. The device then polls with `Authorization: Bearer <raw token>`. Only the

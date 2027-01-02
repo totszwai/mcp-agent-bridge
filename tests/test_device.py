@@ -160,6 +160,64 @@ def test_pairing_code_required_and_scoped(db):
     assert len(store.list_devices()) == 1
 
 
+def test_pairing_code_attempt_limit_fails_job(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    for remaining in (4, 3, 2, 1):
+        with pytest.raises(store.BridgeError, match=f"{remaining} attempts? remaining"):
+            store.complete_task(posted["id"], "lg-gpad",
+                                summary=pairing_summary(pairing_code="999999"),
+                                claim_secret=claimed["claim_secret"])
+        assert store.get_task(posted["id"])["status"] == "claimed"
+    with pytest.raises(store.BridgeError, match="attempt limit reached, pairing job failed"):
+        store.complete_task(posted["id"], "lg-gpad",
+                            summary=pairing_summary(pairing_code="999999"),
+                            claim_secret=claimed["claim_secret"])
+    job = store.get_task(posted["id"])
+    assert job["status"] == "failed"
+    assert store.list_devices() == []
+    connection = sqlite3.connect(db)
+    attempts, secret_hash = connection.execute(
+        "SELECT pairing_code_attempts, claim_secret_hash FROM tasks WHERE id = ?",
+        (posted["id"],)).fetchone()
+    connection.close()
+    assert attempts == 5
+    assert secret_hash is None
+    # Even the right code cannot revive a failed pairing job.
+    with pytest.raises(store.BridgeError, match="failed, not claimed"):
+        store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                            claim_secret=claimed["claim_secret"])
+    assert store.list_devices() == []
+
+
+def test_pairing_code_four_wrong_then_right_succeeds(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    for _ in range(4):
+        with pytest.raises(store.BridgeError, match="pairing_code"):
+            store.complete_task(posted["id"], "lg-gpad",
+                                summary=pairing_summary(pairing_code="999999"),
+                                claim_secret=claimed["claim_secret"])
+    finished = store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                                   claim_secret=claimed["claim_secret"])
+    assert finished["status"] == "completed"
+    assert len(store.list_devices()) == 1
+
+
+def test_wrong_claim_secret_does_not_burn_pairing_code_attempts(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    for _ in range(5):
+        with pytest.raises(store.BridgeError, match="claim_secret"):
+            store.complete_task(posted["id"], "lg-gpad",
+                                summary=pairing_summary(pairing_code="999999"),
+                                claim_secret="wrong-secret")
+    finished = store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                                   claim_secret=claimed["claim_secret"])
+    assert finished["status"] == "completed"
+    assert len(store.list_devices()) == 1
+
+
 def test_claim_secret_required_for_pairing_completion(db):
     posted = post_pairing()
     claimed = store.claim_task(posted["id"], "lg-gpad")
