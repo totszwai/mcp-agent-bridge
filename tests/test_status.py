@@ -41,14 +41,14 @@ def test_pending_tasks_endpoint(status_url):
     code, content_type, body = fetch(f"{status_url}/pending-tasks")
     assert code == 200
     assert content_type == "application/json"
-    assert json.loads(body) == {"pending": 0, "claimed": 0, "stale": 0}
+    assert json.loads(body) == {"pending": 0, "claimed": 0, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_root_path_behind_proxy(status_url):
     code, content_type, body = fetch(f"{status_url}/")
     assert code == 200
     assert content_type == "application/json"
-    assert json.loads(body) == {"pending": 0, "claimed": 0, "stale": 0}
+    assert json.loads(body) == {"pending": 0, "claimed": 0, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_unknown_path_is_404(status_url):
@@ -64,10 +64,10 @@ def test_non_get_is_405(status_url):
 def test_count_updates_as_tasks_posted_and_claimed(status_url):
     store.post_task("One", "example/app", "Do one")
     store.post_task("Two", "example/app", "Do two")
-    assert json.loads(fetch(f"{status_url}/pending-tasks")[2]) == {"pending": 2, "claimed": 0, "stale": 0}
+    assert json.loads(fetch(f"{status_url}/pending-tasks")[2]) == {"pending": 2, "claimed": 0, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
     store.claim_task(1, "worker-a")
-    assert json.loads(fetch(f"{status_url}/pending-tasks")[2]) == {"pending": 1, "claimed": 1, "stale": 0}
+    assert json.loads(fetch(f"{status_url}/pending-tasks")[2]) == {"pending": 1, "claimed": 1, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_status_server_off_by_default(db):
@@ -109,7 +109,7 @@ def counts(status_url):
 def test_fresh_claim_is_claimed_but_not_stale(status_url):
     store.post_task("Fresh", "example/app", "Do it")
     store.claim_task(1, "worker-a")
-    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 0}
+    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_backdated_claim_is_stale(status_url, db):
@@ -118,7 +118,7 @@ def test_backdated_claim_is_stale(status_url, db):
     store.claim_task(1, "worker-a")
     store.claim_task(2, "worker-b")
     backdate(db, 1, ago(1000))
-    assert counts(status_url) == {"pending": 0, "claimed": 2, "stale": 1}
+    assert counts(status_url) == {"pending": 0, "claimed": 2, "stale": 1, "device_pending": 0, "pairing_pending": 0}
     assert store.get_task(1)["status"] == "claimed"  # the flag never releases
 
 
@@ -127,7 +127,7 @@ def test_stale_threshold_is_configurable(status_url, db, monkeypatch):
     store.post_task("Old", "example/app", "Do it")
     store.claim_task(1, "worker-a")
     backdate(db, 1, ago(120))
-    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 1}
+    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 1, "device_pending": 0, "pairing_pending": 0}
 
 
 @pytest.mark.parametrize("value", ["0", "", "  "])
@@ -136,7 +136,7 @@ def test_stale_disabled(status_url, db, monkeypatch, value):
     store.post_task("Old", "example/app", "Do it")
     store.claim_task(1, "worker-a")
     backdate(db, 1, ago(3600))
-    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 0}
+    assert counts(status_url) == {"pending": 0, "claimed": 1, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_legacy_null_claimed_at_uses_updated_at(status_url, db):
@@ -146,14 +146,14 @@ def test_legacy_null_claimed_at_uses_updated_at(status_url, db):
     store.claim_task(2, "worker-a")
     backdate(db, 1, None, updated_at=ago(1800))
     backdate(db, 2, None, updated_at=ago(10))
-    assert counts(status_url) == {"pending": 0, "claimed": 2, "stale": 1}
+    assert counts(status_url) == {"pending": 0, "claimed": 2, "stale": 1, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_claim_past_timeout_counts_as_pending_not_stale(status_url, db):
     store.post_task("Timed out", "example/app", "Do it")
     store.claim_task(1, "worker-a")
     backdate(db, 1, ago(7300))
-    assert counts(status_url) == {"pending": 1, "claimed": 0, "stale": 0}
+    assert counts(status_url) == {"pending": 1, "claimed": 0, "stale": 0, "device_pending": 0, "pairing_pending": 0}
 
 
 def test_stale_response_exposes_counts_only(status_url, db):
@@ -163,6 +163,6 @@ def test_stale_response_exposes_counts_only(status_url, db):
     code, content_type, body = fetch(f"{status_url}/")
     assert code == 200
     assert content_type == "application/json"
-    assert json.loads(body) == {"pending": 0, "claimed": 1, "stale": 1}
+    assert json.loads(body) == {"pending": 0, "claimed": 1, "stale": 1, "device_pending": 0, "pairing_pending": 0}
     for secret in (b"Secret", b"private/repo", b"worker-secret"):
         assert secret not in body

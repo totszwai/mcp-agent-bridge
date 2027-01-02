@@ -30,16 +30,16 @@ def test_lifecycle_events_go_to_stderr(db, capsys):
     store.cancel_task(4, reason="no longer needed")
 
     assert bridge_lines(capsys) == [
-        "[bridge] queued #1 repo=example/app by=architect title=Add login",
+        "[bridge] queued #1 repo=example/app kind=code target= by=architect title=Add login",
         "[bridge] claimed #1 worker=worker-a repo=example/app title=Add login",
         "[bridge] completed #1 worker=worker-a repo=example/app checks_passed=true webhook=disabled",
-        "[bridge] queued #2 repo=example/app by= title=Broken",
+        "[bridge] queued #2 repo=example/app kind=code target= by= title=Broken",
         "[bridge] claimed #2 worker=worker-b repo=example/app title=Broken",
         "[bridge] failed #2 worker=worker-b repo=example/app error=tests failed webhook=disabled",
-        "[bridge] queued #3 repo=example/app by= title=Checks only",
+        "[bridge] queued #3 repo=example/app kind=code target= by= title=Checks only",
         "[bridge] claimed #3 worker=worker-b repo=example/app title=Checks only",
         "[bridge] failed #3 worker=worker-b repo=example/app error=checks_passed=false webhook=disabled",
-        "[bridge] queued #4 repo=example/app by= title=Later",
+        "[bridge] queued #4 repo=example/app kind=code target= by= title=Later",
         "[bridge] canceled #4 repo=example/app reason=no longer needed",
     ]
 
@@ -49,7 +49,7 @@ def test_log_fields_are_single_line_and_short(db, capsys):
     store.cancel_task(1, reason="why\r\nnot")
     lines = bridge_lines(capsys)
     assert len(lines) == 2
-    assert lines[0].startswith("[bridge] queued #1 repo=example/app by=a b title=Line one line two [31m xxx")
+    assert lines[0].startswith("[bridge] queued #1 repo=example/app kind=code target= by=a b title=Line one line two [31m xxx")
     assert lines[0].endswith("...")
     assert len(lines[0].split("title=", 1)[1]) == store.MAX_LOG_FIELD_CHARS
     assert lines[1] == "[bridge] canceled #1 repo=example/app reason=why not"
