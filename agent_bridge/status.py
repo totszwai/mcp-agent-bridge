@@ -1,4 +1,6 @@
-"""Optional read-only HTTP status endpoint: GET /pending-tasks returns {"pending": n, "claimed": n, "stale": n}.
+"""Optional read-only HTTP status endpoint: GET /pending-tasks returns
+{"pending": n, "claimed": n, "stale": n, "device_pending": n, "pairing_pending": n}.
+pending/claimed/stale count code/review tasks only.
 
 Off unless MCP_AGENT_BRIDGE_STATUS_PORT is set. Exposes only counts,
 never titles, recipes or patches, so credential-free pollers can watch

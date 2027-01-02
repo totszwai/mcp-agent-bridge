@@ -4,19 +4,21 @@ A stdio MCP server that lets agents hand tasks to each other. An architect posts
 
 | Tool | Does |
 | ---- | ---- |
-| `post_task(title, repo, recipe, base_ref?, created_by?, kind?)` | create a `pending` task, returns `{id, status}`; `kind` is `code` (default) or `review` |
-| `list_tasks(status?, limit?, kind?)` | newest tasks as `{id, title, repo, kind, status, worker_id, updated_at}`; `kind` filters by `code` or `review` |
+| `post_task(title, repo?, recipe, base_ref?, created_by?, kind?, target?)` | create a `pending` task, returns `{id, status}`; `kind` is `code` (default), `review`, `device` or `device-pairing`; `target` (device id) is required for `device` and rejected otherwise |
+| `list_tasks(status?, limit?, kind?, target?)` | newest tasks as `{id, title, repo, kind, target, status, worker_id, updated_at, expires_at}` |
 | `get_task(task_id)` | full task, including recipe, patch, summary, checks and timestamps |
 | `claim_task(task_id, worker_id)` | atomically move `pending` to `claimed` |
 | `complete_task(task_id, worker_id, patch?, summary?, checks_passed?, error?)` | store the patch; `completed`, or `failed` if `error` is set or `checks_passed` is false |
 | `release_task(task_id, worker_id?, reason?)` | hand a `claimed` task back to `pending` with the same id; if `worker_id` is given it must be the claimer |
 | `cancel_task(task_id, reason?)` | cancel a `pending` or `claimed` task |
+| `list_devices()` | paired devices as `{device_id, name, capabilities, paired_at, last_seen_at, revoked}`; token hashes are never exposed (admin) |
+| `revoke_device(device_id)` | revoke a paired device; its token stops working immediately (admin) |
 
 Only the worker that claimed a task can complete it. A second claim of the same task is rejected.
 
 ## Task kinds
 
-Every task has a `kind`: `code` (the default, so existing callers are unchanged) or `review`. It is returned by `get_task`, `list_tasks` and `claim_task`, and included as `kind` in the completion webhook payload. Existing databases are migrated on startup and their tasks become `code`.
+Every task has a `kind`: `code` (the default, so existing callers are unchanged), `review`, `device` or `device-pairing`. Unknown kinds are rejected. It is returned by `get_task`, `list_tasks` and `claim_task`, and included as `kind` in the completion webhook payload. Existing databases are migrated on startup and their tasks become `code`.
 
 A `review` task asks the worker to review a story instead of writing code:
 
@@ -24,6 +26,71 @@ A `review` task asks the worker to review a story instead of writing code:
 - `recipe` is the review brief. It should state the scope (book, chapter or scene ids) and what to check (for example continuity, pacing, character voice, reading level).
 - The worker does not clone anything or run any code. It reads the story only through the `storyboard` MCP tools (`list_outline`, `get_entity` with `include_body`, `search`, `get_changes` or `list_unreviewed`), and leaves feedback with `add_note` anchored to the scene or chapter ids, using `author="muse"`. It never edits prose or fields.
 - The worker finishes with `complete_task`, leaving `patch` empty and putting a concise review summary in `summary`: overall verdict, top issues by severity, and the note ids created. On failure it reports through `complete_task` with `checks_passed=false` and the reason in `error`.
+
+## Device tasks and pairing
+
+`device` and `device-pairing` let a paired Android device (for example an
+accessibility assistant such as android-agent-bridge) execute commands posted
+by an agent. The device polls the bridge; the bridge never connects to it.
+
+- A `device` task is a command for one paired device: `target` is the device
+  id (required, `[a-z0-9-]{1,64}`), `repo` may be empty, and `recipe` is the
+  command, for example `{"action": "install", "package": "com.example.app"}`.
+  The action vocabulary is the device client's contract, not the bridge's;
+  the bridge only routes by `target` and records the result.
+- A `device-pairing` task pairs a new device. It needs no `target` or `repo`
+  (pairing creates the identity) and **expires 5 minutes after creation**:
+  expired jobs are not listed as pending and cannot be claimed.
+
+Pairing flow:
+
+1. An admin posts `post_task(kind="device-pairing", title=..., recipe=...)`.
+2. The unpaired device, with no token, lists pending `device-pairing` jobs,
+   claims one, and prompts its user to confirm pairing.
+3. On confirm, the device generates its own token, keeps the raw token, and
+   completes the job with `summary` as JSON:
+   `{"device_id": "lg-gpad", "name": "LG G Pad", "token_hash": "<sha256 hex of the token>", "capabilities": ["install", "launch", "close"]}`.
+   The bridge validates this strictly (device id slug, 64 lowercase hex
+   `token_hash`, capability strings, no extra fields) and registers the
+   device. An invalid payload rejects the completion and registers nothing;
+   completing with `error` set (user declined) also registers nothing.
+   Re-pairing the same `device_id` replaces the token hash and clears
+   revocation.
+4. The device then polls with `Authorization: Bearer <raw token>`. Only the
+   hash is stored server-side. `revoke_device` kills a token immediately;
+   the device can pair again through a new pairing job.
+
+### Auth scopes
+
+Enforcement is per request on the HTTP transport (below) and happens at
+`tools/call`; the MCP handshake and `tools/list` stay open so an unpaired
+device can pair. Three scopes:
+
+| Caller | May |
+| --- | --- |
+| Admin bearer token (`MCP_AGENT_BRIDGE_ADMIN_TOKEN`), or stdio | everything |
+| Device bearer token (sha256 matches a paired, non-revoked device) | `list_tasks(kind="device", target=<own id>)`; claim/get/complete `device` tasks targeted at itself, with `worker_id` equal to its device id |
+| No/unknown token | list pending `device-pairing` jobs; claim, get and complete a `device-pairing` job. Nothing else |
+
+A device token can never post tasks or see code/review work, so a leaked
+device token cannot make a device do anything; at worst it can steal or
+fake-complete that device's own tasks, and it is revocable. Stdio callers are
+admin because stdio is trusted local transport: whoever spawned the server
+(for example an aggregator that already authenticated the HTTP caller) is
+the boundary. Note the pairing window is the trust moment: anyone who can
+reach the HTTP port during those 5 minutes could claim the job first and
+register a device id, so verify the result with `list_devices` before
+posting device tasks, and keep the port on a trusted network.
+
+### HTTP transport
+
+Set `MCP_AGENT_BRIDGE_HTTP_PORT` to also serve streamable HTTP at `/mcp`
+(stateless, JSON responses) alongside stdio, in the same process and
+database. `MCP_AGENT_BRIDGE_HTTP_HOST` defaults to `127.0.0.1`; set `0.0.0.0`
+in containers / for LAN devices. Set `MCP_AGENT_BRIDGE_ADMIN_TOKEN` or HTTP
+admin access stays disabled (pairing and device tokens still work). Devices
+poll this endpoint directly; an aggregator in front of stdio does not see
+device tokens and cannot enforce these scopes.
 
 ## Install and run
 
@@ -49,6 +116,9 @@ The tarball URL avoids a `uvx` / git object-format mismatch on SHA-256 repos.
 | `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN` | unset | optional bearer token sent with the webhook |
 | `MCP_AGENT_BRIDGE_STATUS_PORT` | unset | port for the read-only status endpoint below; unset or empty disables it |
 | `MCP_AGENT_BRIDGE_STATUS_HOST` | `127.0.0.1` | bind address for the status endpoint; use `0.0.0.0` in containers |
+| `MCP_AGENT_BRIDGE_HTTP_PORT` | unset | port for the device-facing streamable HTTP MCP endpoint at `/mcp`; unset or empty disables it |
+| `MCP_AGENT_BRIDGE_HTTP_HOST` | `127.0.0.1` | bind address for the HTTP endpoint; use `0.0.0.0` in containers / for LAN devices |
+| `MCP_AGENT_BRIDGE_ADMIN_TOKEN` | unset | admin bearer token for the HTTP endpoint; unset disables HTTP admin access (pairing/device tokens still work) |
 
 A webhook failure does not fail `complete_task`. The result includes `webhook_status`: `disabled`, `delivered`, `invalid_url`, or `failed`.
 
@@ -56,7 +126,7 @@ A webhook failure does not fail `complete_task`. The result includes `webhook_st
 
 Set `MCP_AGENT_BRIDGE_STATUS_PORT` to a valid port (1-65535) to also serve a tiny read-only HTTP endpoint alongside the stdio MCP server. It is off by default; an invalid port value stops startup with an error. `MCP_AGENT_BRIDGE_STATUS_HOST` sets the bind address and defaults to `127.0.0.1`; set it to `0.0.0.0` in containers so a reverse proxy or port mapping can reach it.
 
-`GET /pending-tasks` (or `GET /`, for path-stripping reverse proxies) returns `200` with `Content-Type: application/json` and a body like `{"pending": 2, "claimed": 1, "stale": 1}`: `pending` and `claimed` are the numbers of tasks with those statuses, and `stale` is the number of `claimed` tasks older than `MCP_AGENT_BRIDGE_STALE_SEC` (timed from `updated_at` when `claimed_at` is empty). Claims past the claim timeout are released back to `pending` before counting. Nothing else is exposed, never titles, recipes, repos, worker ids or patches, so a credential-free poller can watch for work without holding any MCP token. When `stale > 0`, a worker should call `list_tasks(status="claimed")` and, for each stale task it claimed but is no longer actively working on, call `release_task` and then claim it again or report it. Other paths return `404` and non-GET methods return `405`.
+`GET /pending-tasks` (or `GET /`, for path-stripping reverse proxies) returns `200` with `Content-Type: application/json` and a body like `{"pending": 2, "claimed": 1, "stale": 1, "device_pending": 0, "pairing_pending": 0}`: `pending`, `claimed` and `stale` count `code`/`review` tasks only, so device work never wakes a coding worker; `stale` is the number of those `claimed` tasks older than `MCP_AGENT_BRIDGE_STALE_SEC` (timed from `updated_at` when `claimed_at` is empty). `device_pending` counts pending `device` tasks and `pairing_pending` counts unexpired pending `device-pairing` jobs. Claims past the claim timeout are released back to `pending` before counting. Nothing else is exposed, never titles, recipes, repos, worker ids or patches, so a credential-free poller can watch for work without holding any MCP token. When `stale > 0`, a worker should call `list_tasks(status="claimed")` and, for each stale task it claimed but is no longer actively working on, call `release_task` and then claim it again or report it. Other paths return `404` and non-GET methods return `405`.
 
 ## mcpserve example
 
@@ -71,7 +141,7 @@ env = { MCP_AGENT_BRIDGE_DB = "/data/bridge.db" }
 enabled = true
 ```
 
-Add `MCP_AGENT_BRIDGE_WEBHOOK_URL` (and optionally `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN`) inside `env` to receive completion webhooks.
+Add `MCP_AGENT_BRIDGE_WEBHOOK_URL` (and optionally `MCP_AGENT_BRIDGE_WEBHOOK_TOKEN`) inside `env` to receive completion webhooks. For device pairing/polling, also add `MCP_AGENT_BRIDGE_HTTP_PORT`, `MCP_AGENT_BRIDGE_HTTP_HOST = "0.0.0.0"` and `MCP_AGENT_BRIDGE_ADMIN_TOKEN` inside `env`, and publish that port: devices talk to the bridge's own `/mcp` HTTP endpoint directly, not through the aggregator.
 
 ## License
 

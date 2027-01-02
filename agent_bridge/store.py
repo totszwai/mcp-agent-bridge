@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import sqlite3
 import urllib.error
@@ -12,13 +13,17 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
-KINDS = ("code", "review")
+KINDS = ("code", "review", "device", "device-pairing")
+DEVICE_KINDS = ("device", "device-pairing")
+PAIRING_TTL_SECONDS = 300
+DEVICE_ID_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
+TOKEN_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
 DEFAULT_CLAIM_TIMEOUT_SEC = 7200
 DEFAULT_STALE_SEC = 900
 MAX_LIST_LIMIT = 100
 WEBHOOK_TIMEOUT_SECONDS = 5
-SUMMARY_COLUMNS = "id, title, repo, kind, status, worker_id, updated_at"
+SUMMARY_COLUMNS = "id, title, repo, kind, target, status, worker_id, updated_at, expires_at"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -29,6 +34,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_ref TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'code',
+    target TEXT NOT NULL DEFAULT '',
+    expires_at TEXT,
     status TEXT NOT NULL,
     worker_id TEXT NOT NULL DEFAULT '',
     patch TEXT NOT NULL DEFAULT '',
@@ -137,15 +144,31 @@ def add_column(connection: sqlite3.Connection, name: str, definition: str) -> No
             raise
 
 
+DEVICES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL,
+    capabilities TEXT NOT NULL DEFAULT '[]',
+    paired_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
 def migrate(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 3:
+    if version >= 4:
         return
     if version < 1:
         connection.executescript(SCHEMA)
     add_column(connection, "claimed_at", "TEXT")
     add_column(connection, "kind", "TEXT NOT NULL DEFAULT 'code'")
-    connection.execute("PRAGMA user_version = 3")
+    add_column(connection, "target", "TEXT NOT NULL DEFAULT ''")
+    add_column(connection, "expires_at", "TEXT")
+    connection.executescript(DEVICES_SCHEMA)
+    connection.execute("PRAGMA user_version = 4")
     connection.commit()
 
 
@@ -183,22 +206,42 @@ def require_kind(kind: str) -> str:
     return kind
 
 
-def post_task(title: str, repo: str, recipe: str, base_ref: str = "", created_by: str = "", kind: str = "code") -> dict:
+def require_device_id(device_id: str) -> str:
+    device_id = optional_text("device_id", device_id).strip()
+    if not DEVICE_ID_PATTERN.fullmatch(device_id):
+        raise BridgeError("device_id must be 1-64 characters of [a-z0-9-]")
+    return device_id
+
+
+def post_task(title: str, repo: str = "", recipe: str = "", base_ref: str = "", created_by: str = "",
+              kind: str = "code", target: str = "") -> dict:
     title = require_text("title", title)
-    repo = require_text("repo", repo)
     recipe = require_text("recipe", recipe)
     base_ref = optional_text("base_ref", base_ref).strip()
     created_by = optional_text("created_by", created_by).strip()
     kind = require_kind(kind)
+    target = optional_text("target", target).strip()
+    if kind == "device":
+        target = require_device_id(target)
+    elif target:
+        raise BridgeError("target is only allowed for kind=device")
+    repo = optional_text("repo", repo).strip()
+    if kind not in DEVICE_KINDS:
+        repo = require_text("repo", repo)
     timestamp = now_iso()
+    expires_at = None
+    if kind == "device-pairing":
+        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=PAIRING_TTL_SECONDS)) \
+            .replace(microsecond=0).isoformat()
     with open_db() as connection:
         cursor = connection.execute(
-            """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, kind, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-            (title, repo, recipe, base_ref, created_by, kind, timestamp, timestamp),
+            """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, kind, target, expires_at,
+                                  status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (title, repo, recipe, base_ref, created_by, kind, target, expires_at, timestamp, timestamp),
         )
         task_id = cursor.lastrowid
-    log_event("queued", {"id": task_id}, repo=repo, by=created_by, title=title)
+    log_event("queued", {"id": task_id}, repo=repo, kind=kind, target=target, by=created_by, title=title)
     return {"id": task_id, "status": "pending"}
 
 
@@ -240,7 +283,8 @@ def release_stale_claims(connection: sqlite3.Connection) -> None:
     cutoff = age_cutoff(timeout)
     stale = connection.execute(
         """SELECT id, worker_id FROM tasks
-           WHERE status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?""",
+           WHERE status = 'claimed' AND kind != 'device-pairing'
+             AND COALESCE(claimed_at, updated_at) < ?""",
         (cutoff,),
     ).fetchall()
     timestamp = now_iso()
@@ -254,21 +298,25 @@ def release_stale_claims(connection: sqlite3.Connection) -> None:
             log_event("released", {"id": row["id"]}, worker=row["worker_id"], reason="claim timeout")
 
 
-def list_tasks(status: str = "", limit: int = 20, kind: str = "") -> list[dict]:
+def list_tasks(status: str = "", limit: int = 20, kind: str = "", target: str = "") -> list[dict]:
     status = optional_text("status", status).strip()
     if status and status not in STATUSES:
         raise BridgeError(f"unknown status {status!r}; choose one of {', '.join(STATUSES)}")
     kind = optional_text("kind", kind).strip()
     if kind and kind not in KINDS:
         raise BridgeError(f"unknown kind {kind!r}; choose one of {', '.join(KINDS)}")
+    target = optional_text("target", target).strip()
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise BridgeError("limit must be a positive integer")
     limit = min(limit, MAX_LIST_LIMIT)
     query = f"SELECT {SUMMARY_COLUMNS} FROM tasks"
-    filters = [(column, value) for column, value in (("status", status), ("kind", kind)) if value]
-    params = tuple(value for _, value in filters)
-    if filters:
-        query += " WHERE " + " AND ".join(f"{column} = ?" for column, _ in filters)
+    filters = [(column, value) for column, value in (("status", status), ("kind", kind), ("target", target)) if value]
+    clauses = [f"{column} = ?" for column, _ in filters]
+    params = [value for _, value in filters]
+    # An expired pairing job is dead: never offer it as pending work.
+    clauses.append("NOT (kind = 'device-pairing' AND status = 'pending' AND expires_at <= ?)")
+    params.append(now_iso())
+    query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY id DESC LIMIT ?"
     with open_db() as connection:
         release_stale_claims(connection)
@@ -283,17 +331,27 @@ def status_counts() -> dict:
     """
     with open_db() as connection:
         release_stale_claims(connection)
+        # pending/claimed/stale cover code+review only, so device work never wakes a coding worker.
         counts = {
-            status: connection.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (status,)).fetchone()[0]
+            status: connection.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = ? AND kind NOT IN ('device', 'device-pairing')",
+                (status,)).fetchone()[0]
             for status in ("pending", "claimed")
         }
         stale_after = stale_seconds()
         counts["stale"] = 0
         if stale_after > 0:
             counts["stale"] = connection.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'claimed' AND COALESCE(claimed_at, updated_at) < ?",
+                """SELECT COUNT(*) FROM tasks WHERE status = 'claimed'
+                     AND kind NOT IN ('device', 'device-pairing')
+                     AND COALESCE(claimed_at, updated_at) < ?""",
                 (age_cutoff(stale_after),),
             ).fetchone()[0]
+        counts["device_pending"] = connection.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'pending' AND kind = 'device'").fetchone()[0]
+        counts["pairing_pending"] = connection.execute(
+            """SELECT COUNT(*) FROM tasks WHERE status = 'pending' AND kind = 'device-pairing'
+                 AND expires_at > ?""", (now_iso(),)).fetchone()[0]
     return counts
 
 
@@ -311,11 +369,14 @@ def claim_task(task_id: int, worker_id: str) -> dict:
         release_stale_claims(connection)
         cursor = connection.execute(
             """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?, claimed_at = ?
-               WHERE id = ? AND status = 'pending'""",
-            (worker_id, timestamp, timestamp, task_id),
+               WHERE id = ? AND status = 'pending'
+                 AND NOT (kind = 'device-pairing' AND expires_at <= ?)""",
+            (worker_id, timestamp, timestamp, task_id, timestamp),
         )
         if cursor.rowcount != 1:
             task = load_task(connection, task_id)
+            if task["kind"] == "device-pairing" and task["status"] == "pending":
+                raise BridgeError(f"task {task_id} is an expired device-pairing job")
             raise BridgeError(f"task {task_id} is {task['status']}, not pending")
         task = load_task(connection, task_id)
     log_event("claimed", task, worker=worker_id, repo=task["repo"], title=task["title"])
@@ -378,6 +439,11 @@ def complete_task(task_id: int, worker_id: str, patch: str = "", summary: str = 
     status = completion_status(checks_passed, error.strip())
     timestamp = now_iso()
     with open_db() as connection:
+        task = load_task(connection, task_id)
+        if task["kind"] == "device-pairing" and status == "completed":
+            # Validate and register first: a bad payload rejects the completion
+            # and leaves the task claimed, with no device registered.
+            register_device(connection, parse_pairing_summary(summary), timestamp)
         cursor = connection.execute(
             """UPDATE tasks SET status = ?, patch = ?, summary = ?, checks_passed = ?, error = ?, updated_at = ?
                WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
@@ -401,6 +467,85 @@ def reject_completion(connection: sqlite3.Connection, task_id: int, worker_id: s
     if task["status"] != "claimed":
         raise BridgeError(f"task {task_id} is {task['status']}, not claimed")
     raise BridgeError(f"task {task_id} is claimed by another worker")
+
+
+def parse_pairing_summary(summary: str) -> dict:
+    """Strictly validate a device-pairing completion summary; returns the device record."""
+    try:
+        payload = json.loads(summary)
+    except (json.JSONDecodeError, TypeError) as err:
+        raise BridgeError("device-pairing summary must be a JSON object") from err
+    if not isinstance(payload, dict):
+        raise BridgeError("device-pairing summary must be a JSON object")
+    unknown = set(payload) - {"device_id", "name", "token_hash", "capabilities"}
+    if unknown:
+        raise BridgeError(f"device-pairing summary has unknown fields: {', '.join(sorted(unknown))}")
+    device_id = require_device_id(payload.get("device_id", ""))
+    token_hash = payload.get("token_hash", "")
+    if not isinstance(token_hash, str) or not TOKEN_HASH_PATTERN.fullmatch(token_hash):
+        raise BridgeError("token_hash must be 64 lowercase hex characters (sha256)")
+    name = payload.get("name", "")
+    if not isinstance(name, str) or len(name) > 128:
+        raise BridgeError("name must be a string of at most 128 characters")
+    capabilities = payload.get("capabilities", [])
+    if (not isinstance(capabilities, list) or len(capabilities) > 64
+            or any(not isinstance(item, str) or not item or len(item) > 64 for item in capabilities)):
+        raise BridgeError("capabilities must be a list of at most 64 short strings")
+    return {"device_id": device_id, "name": name, "token_hash": token_hash, "capabilities": capabilities}
+
+
+def register_device(connection: sqlite3.Connection, device: dict, timestamp: str) -> None:
+    """Upsert a paired device; re-pairing replaces the token hash and clears revocation."""
+    connection.execute(
+        """INSERT INTO devices (device_id, name, token_hash, capabilities, paired_at, last_seen_at, revoked)
+           VALUES (?, ?, ?, ?, ?, ?, 0)
+           ON CONFLICT(device_id) DO UPDATE SET name = excluded.name, token_hash = excluded.token_hash,
+               capabilities = excluded.capabilities, paired_at = excluded.paired_at,
+               last_seen_at = excluded.last_seen_at, revoked = 0""",
+        (device["device_id"], device["name"], device["token_hash"],
+         json.dumps(device["capabilities"]), timestamp, timestamp),
+    )
+
+
+def row_to_device(row: sqlite3.Row) -> dict:
+    device = dict(row)
+    device["capabilities"] = json.loads(device["capabilities"])
+    device["revoked"] = bool(device["revoked"])
+    return device
+
+
+def list_devices() -> list[dict]:
+    """Paired devices for the admin; token hashes are never exposed."""
+    with open_db() as connection:
+        rows = connection.execute(
+            """SELECT device_id, name, capabilities, paired_at, last_seen_at, revoked
+               FROM devices ORDER BY device_id""").fetchall()
+    return [row_to_device(row) for row in rows]
+
+
+def revoke_device(device_id: str) -> dict:
+    device_id = require_device_id(device_id)
+    with open_db() as connection:
+        cursor = connection.execute("UPDATE devices SET revoked = 1 WHERE device_id = ?", (device_id,))
+        if cursor.rowcount != 1:
+            raise BridgeError(f"device {device_id} not found")
+        row = connection.execute(
+            """SELECT device_id, name, capabilities, paired_at, last_seen_at, revoked
+               FROM devices WHERE device_id = ?""", (device_id,)).fetchone()
+    log_event("device-revoked", {"id": 0}, device=device_id)
+    return row_to_device(row)
+
+
+def find_device_by_token_hash(token_hash: str) -> dict | None:
+    with open_db() as connection:
+        row = connection.execute(
+            "SELECT * FROM devices WHERE token_hash = ? AND revoked = 0", (token_hash,)).fetchone()
+    return row_to_device(row) if row else None
+
+
+def touch_device(device_id: str) -> None:
+    with open_db() as connection:
+        connection.execute("UPDATE devices SET last_seen_at = ? WHERE device_id = ?", (now_iso(), device_id))
 
 
 def cancel_task(task_id: int, reason: str = "") -> dict:
@@ -441,6 +586,7 @@ def deliver_webhook(task: dict) -> str:
         "title": task["title"],
         "repo": task["repo"],
         "kind": task["kind"],
+        "target": task["target"],
         "status": task["status"],
         "worker_id": task["worker_id"],
         "summary": task["summary"],

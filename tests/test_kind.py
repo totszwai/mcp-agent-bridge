@@ -71,7 +71,7 @@ def test_old_database_without_kind_migrates_to_code(db):
     store.post_task("Review", "epic-mech-adventure", "Review it", kind="review")
     assert store.get_task(2)["kind"] == "review"
     connection = sqlite3.connect(db)
-    assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
     connection.close()
 
 
