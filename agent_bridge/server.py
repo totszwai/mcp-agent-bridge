@@ -22,7 +22,8 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     def post_task(ctx: Context, title: str, repo: str = "", recipe: str = "", base_ref: str = "",
-                  created_by: str = "", kind: str = "code", target: str = "") -> dict:
+                  created_by: str = "", kind: str = "code", target: str = "",
+                  pairing_code: str = "") -> dict:
         """Create a pending task. title and recipe are required. Returns {"id", "status"}.
         kind is "code" (default), "review", "device" or "device-pairing".
         For kind="review", repo is the story name (for example "epic-mech-adventure") and recipe is the
@@ -31,9 +32,12 @@ def build_server() -> MCPServer:
         For kind="device", target is the paired device id that must run the task and repo may be empty;
         recipe is the device command (for example a JSON action). target is rejected for other kinds.
         kind="device-pairing" needs no target or repo: pairing creates the device identity. The job
-        expires 5 minutes after creation. Admin only."""
+        expires 5 minutes after creation and requires pairing_code (4-12 alphanumeric characters,
+        6 digits recommended): give the code to the device user out-of-band to type on the device.
+        Only a salted hash is stored; the code is never returned and must not be put in recipe.
+        pairing_code is rejected for other kinds. Admin only."""
         return call_store(ctx, "post_task", {}, store.post_task,
-                          title, repo, recipe, base_ref, created_by, kind, target)
+                          title, repo, recipe, base_ref, created_by, kind, target, pairing_code)
 
     @mcp.tool()
     def list_tasks(ctx: Context, status: str = "", limit: int = 20, kind: str = "", target: str = "") -> list[dict]:
@@ -55,8 +59,9 @@ def build_server() -> MCPServer:
     @mcp.tool()
     def claim_task(ctx: Context, task_id: int, worker_id: str) -> dict:
         """Claim a pending task for worker_id. Fails if the task is not pending, so only one worker can claim it.
-        Device-pairing jobs also fail once expired. A device must claim its own kind=device tasks with
-        worker_id equal to its device id.
+        Device-pairing jobs also fail once expired; claiming one returns a one-time claim_secret
+        (only in this response) that complete_task must present. A device must claim its own
+        kind=device tasks with worker_id equal to its device id.
         If the worker hits an unresolvable error, blocker, or refusal while working on a claimed task, it should stop
         immediately and report it via complete_task with checks_passed=False and error set, instead of leaving the task claimed.
         For kind="review": do not clone anything or run any code. Read the story named in repo only through the storyboard
@@ -67,7 +72,7 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     def complete_task(ctx: Context, task_id: int, worker_id: str, patch: str = "", summary: str = "",
-                      checks_passed: bool = True, error: str = "") -> dict:
+                      checks_passed: bool = True, error: str = "", claim_secret: str = "") -> dict:
         """Finish a claimed task. worker_id must be the worker that claimed it. Stores the git patch and summary.
         The task becomes failed when error is non-empty or checks_passed is false, otherwise completed.
         Returns the task plus webhook_status (disabled, delivered, invalid_url, or failed).
@@ -75,12 +80,17 @@ def build_server() -> MCPServer:
         and the exact reason in error, rather than retrying or abandoning the task in claimed state.
         For kind="review", leave patch empty and put a concise review summary in summary: overall verdict,
         top issues by severity, and the note ids created. On failure, report through complete_task with an error, as above.
-        For kind="device-pairing", a successful completion registers the device: summary must be JSON
-        {"device_id": "...", "name": "...", "token_hash": "<sha256 hex of the device token>",
-        "capabilities": ["install", ...]}. An invalid payload rejects the completion and registers
-        nothing; completing with error set (user declined) also registers nothing."""
+        For kind="device-pairing", claim_secret from the claim response is required and completion
+        is rejected after the job's expiry plus 120 seconds. A successful completion registers a
+        NEW device (an existing device_id is rejected; an admin deletes it first to re-pair):
+        summary must be JSON {"device_id": "...", "name": "...",
+        "token_hash": "<sha256 hex of the device token>", "capabilities": ["install", ...],
+        "pairing_code": "<code the user typed>"}. A wrong code or invalid payload rejects the
+        completion and registers nothing; completing with error set (user declined) also registers
+        nothing. The typed code is scrubbed from the stored summary."""
         return call_store(ctx, "complete_task", {"task_id": task_id, "worker_id": worker_id},
-                          store.complete_task, task_id, worker_id, patch, summary, checks_passed, error)
+                          store.complete_task, task_id, worker_id, patch, summary,
+                          checks_passed, error, claim_secret)
 
     @mcp.tool()
     def release_task(ctx: Context, task_id: int, worker_id: str = "", reason: str = "") -> dict:
@@ -105,9 +115,15 @@ def build_server() -> MCPServer:
 
     @mcp.tool()
     def revoke_device(ctx: Context, device_id: str) -> dict:
-        """Revoke a paired device; its token stops working immediately. The device can pair again
-        through a new device-pairing job. Admin only."""
+        """Revoke a paired device; its token stops working immediately and pairing cannot
+        un-revoke it. Admin only."""
         return call_store(ctx, "revoke_device", {}, store.revoke_device, device_id)
+
+    @mcp.tool()
+    def delete_device(ctx: Context, device_id: str) -> dict:
+        """Delete a paired device record entirely. This is the re-pair path: pairing only creates
+        new devices, so delete the old record before pairing the same device_id again. Admin only."""
+        return call_store(ctx, "delete_device", {}, store.delete_device, device_id)
 
     return mcp
 

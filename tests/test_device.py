@@ -3,6 +3,7 @@ import json
 import socket
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 
@@ -15,6 +16,7 @@ from tests.test_bridge import call
 
 ADMIN_TOKEN = "admin-secret"
 DEVICE_TOKEN = "tablet-secret-token"
+PAIRING_CODE = "123456"
 
 
 @pytest.fixture
@@ -32,15 +34,22 @@ def pairing_summary(device_id="lg-gpad", token=DEVICE_TOKEN, **overrides):
         "name": "LG G Pad",
         "token_hash": hashlib.sha256(token.encode()).hexdigest(),
         "capabilities": ["install", "launch", "close"],
+        "pairing_code": PAIRING_CODE,
     }
     payload.update(overrides)
     return json.dumps(payload)
 
 
+def post_pairing(title="Pair"):
+    return store.post_task(title, recipe="Pair this device", kind="device-pairing",
+                           pairing_code=PAIRING_CODE)
+
+
 def pair_device(device_id="lg-gpad", token=DEVICE_TOKEN):
-    posted = store.post_task("Pair device", recipe="Pair this device", kind="device-pairing")
-    store.claim_task(posted["id"], device_id)
-    return store.complete_task(posted["id"], device_id, summary=pairing_summary(device_id, token))
+    posted = post_pairing("Pair device")
+    claimed = store.claim_task(posted["id"], device_id)
+    return store.complete_task(posted["id"], device_id, summary=pairing_summary(device_id, token),
+                               claim_secret=claimed["claim_secret"])
 
 
 def test_kind_and_target_validation(db):
@@ -58,7 +67,8 @@ def test_kind_and_target_validation(db):
     task = call(mcp, "get_task", task_id=1)
     assert task["kind"] == "device" and task["target"] == "lg-gpad" and task["repo"] == ""
 
-    pairing = call(mcp, "post_task", title="Pair", recipe="Pair this device", kind="device-pairing")
+    pairing = call(mcp, "post_task", title="Pair", recipe="Pair this device", kind="device-pairing",
+                   pairing_code=PAIRING_CODE)
     task = call(mcp, "get_task", task_id=pairing["id"])
     assert task["target"] == "" and task["repo"] == "" and task["expires_at"] > task["created_at"]
 
@@ -84,31 +94,144 @@ def test_pairing_registers_device(db):
     pairing_summary(extra="field"),
 ])
 def test_invalid_pairing_payload_registers_nothing(db, summary):
-    posted = store.post_task("Pair", recipe="Pair", kind="device-pairing")
-    store.claim_task(posted["id"], "lg-gpad")
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
     with pytest.raises(store.BridgeError):
-        store.complete_task(posted["id"], "lg-gpad", summary=summary)
+        store.complete_task(posted["id"], "lg-gpad", summary=summary,
+                            claim_secret=claimed["claim_secret"])
     assert store.list_devices() == []
     assert store.get_task(posted["id"])["status"] == "claimed"
 
 
 def test_declined_pairing_registers_nothing(db):
-    posted = store.post_task("Pair", recipe="Pair", kind="device-pairing")
-    store.claim_task(posted["id"], "lg-gpad")
-    finished = store.complete_task(posted["id"], "lg-gpad", checks_passed=False, error="user declined")
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    finished = store.complete_task(posted["id"], "lg-gpad", checks_passed=False, error="user declined",
+                                   claim_secret=claimed["claim_secret"])
     assert finished["status"] == "failed"
     assert store.list_devices() == []
 
 
-def test_repair_replaces_token_and_clears_revocation(db):
+def test_pairing_cannot_take_over_or_unrevoke_existing_device(db):
     pair_device()
+    with pytest.raises(store.BridgeError, match="already exists"):
+        pair_device(token="attacker-token")
+    assert store.find_device_by_token_hash(
+        hashlib.sha256(DEVICE_TOKEN.encode()).hexdigest())["device_id"] == "lg-gpad"
+    assert store.find_device_by_token_hash(hashlib.sha256(b"attacker-token").hexdigest()) is None
+
     store.revoke_device("lg-gpad")
+    with pytest.raises(store.BridgeError, match="already exists"):
+        pair_device(token="attacker-token")
     assert store.list_devices()[0]["revoked"] is True
+
+
+def test_delete_device_then_repair(db):
+    pair_device()
+    deleted = store.delete_device("lg-gpad")
+    assert deleted["device_id"] == "lg-gpad"
+    assert store.list_devices() == []
+    with pytest.raises(store.BridgeError, match="not found"):
+        store.delete_device("lg-gpad")
     pair_device(token="new-token")
-    device = store.list_devices()[0]
-    assert device["revoked"] is False
     assert store.find_device_by_token_hash(hashlib.sha256(b"new-token").hexdigest())["device_id"] == "lg-gpad"
     assert store.find_device_by_token_hash(hashlib.sha256(DEVICE_TOKEN.encode()).hexdigest()) is None
+
+
+def test_pairing_code_required_and_scoped(db):
+    with pytest.raises(store.BridgeError, match="pairing_code"):
+        store.post_task("Pair", recipe="Pair", kind="device-pairing")
+    with pytest.raises(store.BridgeError, match="pairing_code"):
+        store.post_task("Pair", recipe="Pair", kind="device-pairing", pairing_code="12")
+    with pytest.raises(store.BridgeError, match="only allowed"):
+        store.post_task("Code", "example/app", "Do it", pairing_code=PAIRING_CODE)
+
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    with pytest.raises(store.BridgeError, match="pairing_code"):
+        store.complete_task(posted["id"], "lg-gpad",
+                            summary=pairing_summary(pairing_code="999999"),
+                            claim_secret=claimed["claim_secret"])
+    assert store.list_devices() == []
+    finished = store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                                   claim_secret=claimed["claim_secret"])
+    assert finished["status"] == "completed"
+    assert PAIRING_CODE not in finished["summary"]
+    assert len(store.list_devices()) == 1
+
+
+def test_claim_secret_required_for_pairing_completion(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    assert len(claimed["claim_secret"]) >= 32
+    for secret in ("", "wrong-secret"):
+        with pytest.raises(store.BridgeError, match="claim_secret"):
+            store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                                claim_secret=secret)
+        with pytest.raises(store.BridgeError, match="claim_secret"):
+            store.complete_task(posted["id"], "lg-gpad", checks_passed=False,
+                                error="user declined", claim_secret=secret)
+    assert store.list_devices() == []
+    assert store.get_task(posted["id"])["status"] == "claimed"
+
+
+def test_pairing_completion_expiry_grace(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    connection = sqlite3.connect(db)
+    # Expired 60s ago: inside the 120s grace, completion still lands.
+    recent_expiry = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    connection.execute("UPDATE tasks SET expires_at = ? WHERE id = ?", (recent_expiry, posted["id"]))
+    connection.commit()
+    finished = store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                                   claim_secret=claimed["claim_secret"])
+    assert finished["status"] == "completed"
+
+    store.delete_device("lg-gpad")
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    old_expiry = (datetime.now(timezone.utc) - timedelta(seconds=121)).isoformat()
+    connection.execute("UPDATE tasks SET expires_at = ? WHERE id = ?", (old_expiry, posted["id"]))
+    connection.commit()
+    connection.close()
+    with pytest.raises(store.BridgeError, match="expired"):
+        store.complete_task(posted["id"], "lg-gpad", summary=pairing_summary(),
+                            claim_secret=claimed["claim_secret"])
+    assert store.list_devices() == []
+
+
+def test_secrets_never_in_task_payloads(db):
+    posted = post_pairing()
+    claimed = store.claim_task(posted["id"], "lg-gpad")
+    connection = sqlite3.connect(db)
+    code_hash, secret_hash = connection.execute(
+        "SELECT pairing_code_hash, claim_secret_hash FROM tasks WHERE id = ?",
+        (posted["id"],)).fetchone()
+    connection.close()
+    assert code_hash and secret_hash
+    for payload in (store.list_tasks(kind="device-pairing"), store.get_task(posted["id"]), claimed):
+        text = json.dumps(payload)
+        assert PAIRING_CODE not in text
+        assert code_hash not in text and secret_hash not in text
+        assert "pairing_code_hash" not in text and "claim_secret_hash" not in text
+    assert claimed["claim_secret"] not in json.dumps(store.get_task(posted["id"]))
+
+
+def test_touch_device_throttled(db):
+    pair_device()
+    connection = sqlite3.connect(db)
+    connection.execute("UPDATE devices SET last_seen_at = '2000-01-01T00:00:00+00:00'")
+    connection.commit()
+    store.touch_device("lg-gpad")
+    first = store.list_devices()[0]["last_seen_at"]
+    assert first > "2000-01-01T00:00:00+00:00"
+    connection.execute("UPDATE devices SET last_seen_at = ?",
+                       ((datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(),))
+    connection.commit()
+    recent = connection.execute("SELECT last_seen_at FROM devices").fetchone()[0]
+    store.touch_device("lg-gpad")
+    assert connection.execute("SELECT last_seen_at FROM devices").fetchone()[0] == recent
+    connection.close()
 
 
 def test_revoke_unknown_device(db):
@@ -117,7 +240,7 @@ def test_revoke_unknown_device(db):
 
 
 def test_expired_pairing_not_listed_or_claimable(db):
-    posted = store.post_task("Pair", recipe="Pair", kind="device-pairing")
+    posted = post_pairing()
     connection = sqlite3.connect(db)
     connection.execute("UPDATE tasks SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?", (posted["id"],))
     connection.commit()
@@ -132,7 +255,7 @@ def test_expired_pairing_not_listed_or_claimable(db):
 def test_status_counts_exclude_device_kinds(db):
     store.post_task("Code", "example/app", "Do it")
     store.post_task("Install", recipe="{}", kind="device", target="lg-gpad")
-    store.post_task("Pair", recipe="Pair", kind="device-pairing")
+    post_pairing()
     claimed = store.post_task("Code claimed", "example/app", "Do it")
     store.claim_task(claimed["id"], "worker-a")
     device_claimed = store.post_task("Launch", recipe="{}", kind="device", target="lg-gpad")
@@ -183,7 +306,8 @@ def rpc(url, tool, args, token=None):
 
 def test_http_pairing_then_device_scope(http_url):
     # Admin posts a pairing job and a code task.
-    pairing = rpc(http_url, "post_task", {"title": "Pair", "recipe": "Pair", "kind": "device-pairing"}, ADMIN_TOKEN)
+    pairing = rpc(http_url, "post_task", {"title": "Pair", "recipe": "Pair", "kind": "device-pairing",
+                                          "pairing_code": PAIRING_CODE}, ADMIN_TOKEN)
     code = rpc(http_url, "post_task", {"title": "Code", "repo": "example/app", "recipe": "Do it"}, ADMIN_TOKEN)
 
     # Unauthenticated: pairing only.
@@ -197,9 +321,15 @@ def test_http_pairing_then_device_scope(http_url):
     assert "not authorized" in rpc(http_url, "list_devices", {})["error"]
 
     claimed = rpc(http_url, "claim_task", {"task_id": pairing["id"], "worker_id": "lg-gpad"})
-    assert claimed["status"] == "claimed"
+    assert claimed["status"] == "claimed" and len(claimed["claim_secret"]) >= 32
+    # Claimed pairing job is invisible anonymously, and completion needs the secret.
+    assert "not authorized" in rpc(http_url, "get_task", {"task_id": pairing["id"]})["error"]
+    assert "claim_secret" in rpc(http_url, "complete_task",
+                                  {"task_id": pairing["id"], "worker_id": "lg-gpad",
+                                   "summary": pairing_summary()})["error"]
     finished = rpc(http_url, "complete_task",
-                   {"task_id": pairing["id"], "worker_id": "lg-gpad", "summary": pairing_summary()})
+                   {"task_id": pairing["id"], "worker_id": "lg-gpad", "summary": pairing_summary(),
+                    "claim_secret": claimed["claim_secret"]})
     assert finished["status"] == "completed"
     assert rpc(http_url, "list_devices", {}, ADMIN_TOKEN)[0]["device_id"] == "lg-gpad"
 

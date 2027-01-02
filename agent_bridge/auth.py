@@ -105,7 +105,12 @@ def authorize_anonymous(tool: str, args: dict) -> None:
         deny()
     if tool in ("claim_task", "get_task", "complete_task"):
         task = load_task_or_deny(args.get("task_id"))
-        if task["kind"] == "device-pairing":
-            return
-        deny()
+        if task["kind"] != "device-pairing":
+            deny()
+        # A claimed pairing job is invisible anonymously: its worker_id must
+        # not leak to someone who could complete the pairing as the claimer.
+        # Completion itself is guarded by the per-claim secret in the store.
+        if tool == "get_task" and task["status"] != "pending":
+            deny()
+        return
     deny()

@@ -1,8 +1,11 @@
 """SQLite task queue: post, claim, complete and cancel tasks."""
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import sqlite3
 import urllib.error
@@ -16,6 +19,9 @@ STATUSES = ("pending", "claimed", "completed", "failed", "canceled")
 KINDS = ("code", "review", "device", "device-pairing")
 DEVICE_KINDS = ("device", "device-pairing")
 PAIRING_TTL_SECONDS = 300
+PAIRING_COMPLETION_GRACE_SECONDS = 120
+PAIRING_CODE_PATTERN = re.compile(r"[A-Za-z0-9]{4,12}")
+SECRET_TASK_FIELDS = ("pairing_code_hash", "claim_secret_hash")
 DEVICE_ID_PATTERN = re.compile(r"[a-z0-9-]{1,64}")
 TOKEN_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 DEFAULT_MAX_PATCH_BYTES = 2 * 1024 * 1024
@@ -36,6 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     kind TEXT NOT NULL DEFAULT 'code',
     target TEXT NOT NULL DEFAULT '',
     expires_at TEXT,
+    pairing_code_hash TEXT,
+    claim_secret_hash TEXT,
     status TEXT NOT NULL,
     worker_id TEXT NOT NULL DEFAULT '',
     patch TEXT NOT NULL DEFAULT '',
@@ -159,7 +167,7 @@ CREATE TABLE IF NOT EXISTS devices (
 
 def migrate(connection: sqlite3.Connection) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 4:
+    if version >= 5:
         return
     if version < 1:
         connection.executescript(SCHEMA)
@@ -167,8 +175,10 @@ def migrate(connection: sqlite3.Connection) -> None:
     add_column(connection, "kind", "TEXT NOT NULL DEFAULT 'code'")
     add_column(connection, "target", "TEXT NOT NULL DEFAULT ''")
     add_column(connection, "expires_at", "TEXT")
+    add_column(connection, "pairing_code_hash", "TEXT")
+    add_column(connection, "claim_secret_hash", "TEXT")
     connection.executescript(DEVICES_SCHEMA)
-    connection.execute("PRAGMA user_version = 4")
+    connection.execute("PRAGMA user_version = 5")
     connection.commit()
 
 
@@ -189,6 +199,8 @@ def row_to_task(row: sqlite3.Row) -> dict:
     task = dict(row)
     if task["checks_passed"] is not None:
         task["checks_passed"] = bool(task["checks_passed"])
+    for field in SECRET_TASK_FIELDS:
+        task.pop(field, None)
     return task
 
 
@@ -197,6 +209,17 @@ def load_task(connection: sqlite3.Connection, task_id: int) -> dict:
     if row is None:
         raise BridgeError(f"task {task_id} not found")
     return row_to_task(row)
+
+
+def load_task_internal(connection: sqlite3.Connection, task_id: int) -> dict:
+    """Full row including secret hashes; never return this to a caller."""
+    row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise BridgeError(f"task {task_id} not found")
+    task = dict(row)
+    if task["checks_passed"] is not None:
+        task["checks_passed"] = bool(task["checks_passed"])
+    return task
 
 
 def require_kind(kind: str) -> str:
@@ -213,8 +236,19 @@ def require_device_id(device_id: str) -> str:
     return device_id
 
 
+def hash_secret(salt: str, secret: str) -> str:
+    return hashlib.sha256(f"{salt}:{secret}".encode("utf-8")).hexdigest()
+
+
+def require_pairing_code(pairing_code: str) -> str:
+    pairing_code = optional_text("pairing_code", pairing_code).strip()
+    if not PAIRING_CODE_PATTERN.fullmatch(pairing_code):
+        raise BridgeError("pairing_code must be 4-12 alphanumeric characters (6 digits recommended)")
+    return pairing_code
+
+
 def post_task(title: str, repo: str = "", recipe: str = "", base_ref: str = "", created_by: str = "",
-              kind: str = "code", target: str = "") -> dict:
+              kind: str = "code", target: str = "", pairing_code: str = "") -> dict:
     title = require_text("title", title)
     recipe = require_text("recipe", recipe)
     base_ref = optional_text("base_ref", base_ref).strip()
@@ -228,6 +262,14 @@ def post_task(title: str, repo: str = "", recipe: str = "", base_ref: str = "", 
     repo = optional_text("repo", repo).strip()
     if kind not in DEVICE_KINDS:
         repo = require_text("repo", repo)
+    pairing_code = optional_text("pairing_code", pairing_code).strip()
+    pairing_code_hash = None
+    if kind == "device-pairing":
+        pairing_code = require_pairing_code(pairing_code)
+        salt = secrets.token_hex(16)
+        pairing_code_hash = f"{salt}${hash_secret(salt, pairing_code)}"
+    elif pairing_code:
+        raise BridgeError("pairing_code is only allowed for kind=device-pairing")
     timestamp = now_iso()
     expires_at = None
     if kind == "device-pairing":
@@ -236,9 +278,10 @@ def post_task(title: str, repo: str = "", recipe: str = "", base_ref: str = "", 
     with open_db() as connection:
         cursor = connection.execute(
             """INSERT INTO tasks (title, repo, recipe, base_ref, created_by, kind, target, expires_at,
-                                  status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-            (title, repo, recipe, base_ref, created_by, kind, target, expires_at, timestamp, timestamp),
+                                  pairing_code_hash, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (title, repo, recipe, base_ref, created_by, kind, target, expires_at,
+             pairing_code_hash, timestamp, timestamp),
         )
         task_id = cursor.lastrowid
     log_event("queued", {"id": task_id}, repo=repo, kind=kind, target=target, by=created_by, title=title)
@@ -365,13 +408,16 @@ def claim_task(task_id: int, worker_id: str) -> dict:
     task_id = require_task_id(task_id)
     worker_id = require_text("worker_id", worker_id)
     timestamp = now_iso()
+    claim_secret = secrets.token_hex(16)
     with open_db() as connection:
         release_stale_claims(connection)
         cursor = connection.execute(
-            """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?, claimed_at = ?
+            """UPDATE tasks SET status = 'claimed', worker_id = ?, updated_at = ?, claimed_at = ?,
+                   claim_secret_hash = CASE WHEN kind = 'device-pairing' THEN ? ELSE claim_secret_hash END
                WHERE id = ? AND status = 'pending'
                  AND NOT (kind = 'device-pairing' AND expires_at <= ?)""",
-            (worker_id, timestamp, timestamp, task_id, timestamp),
+            (worker_id, timestamp, timestamp, hash_secret(str(task_id), claim_secret),
+             task_id, timestamp),
         )
         if cursor.rowcount != 1:
             task = load_task(connection, task_id)
@@ -380,6 +426,9 @@ def claim_task(task_id: int, worker_id: str) -> dict:
             raise BridgeError(f"task {task_id} is {task['status']}, not pending")
         task = load_task(connection, task_id)
     log_event("claimed", task, worker=worker_id, repo=task["repo"], title=task["title"])
+    if task["kind"] == "device-pairing":
+        # Only the claimer ever sees this; completion must present it.
+        task["claim_secret"] = claim_secret
     return task
 
 
@@ -401,7 +450,8 @@ def release_task(task_id: int, worker_id: str = "", reason: str = "") -> dict:
             raise BridgeError(f"task {task_id} is claimed by another worker")
         claimer = task["worker_id"]
         cursor = connection.execute(
-            """UPDATE tasks SET status = 'pending', worker_id = '', claimed_at = NULL, updated_at = ?
+            """UPDATE tasks SET status = 'pending', worker_id = '', claimed_at = NULL,
+                   claim_secret_hash = NULL, updated_at = ?
                WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
             (timestamp, task_id, claimer),
         )
@@ -428,22 +478,29 @@ def completion_status(checks_passed: bool, error: str) -> str:
 
 
 def complete_task(task_id: int, worker_id: str, patch: str = "", summary: str = "",
-                  checks_passed: bool = True, error: str = "") -> dict:
+                  checks_passed: bool = True, error: str = "", claim_secret: str = "") -> dict:
     task_id = require_task_id(task_id)
     worker_id = require_text("worker_id", worker_id)
     patch = check_patch_size(patch)
     summary = optional_text("summary", summary)
     error = optional_text("error", error)
+    claim_secret = optional_text("claim_secret", claim_secret).strip()
     if not isinstance(checks_passed, bool):
         raise BridgeError("checks_passed must be a boolean")
     status = completion_status(checks_passed, error.strip())
     timestamp = now_iso()
     with open_db() as connection:
-        task = load_task(connection, task_id)
-        if task["kind"] == "device-pairing" and status == "completed":
-            # Validate and register first: a bad payload rejects the completion
-            # and leaves the task claimed, with no device registered.
-            register_device(connection, parse_pairing_summary(summary), timestamp)
+        task = load_task_internal(connection, task_id)
+        if task["kind"] == "device-pairing":
+            # Any failure below rejects the completion, leaves the task
+            # claimed, and registers nothing (the transaction rolls back).
+            check_pairing_completion(task, claim_secret)
+            if status == "completed":
+                device = parse_pairing_summary(summary)
+                check_pairing_code(task, device.pop("pairing_code"))
+                register_device(connection, device, timestamp)
+                # The typed code must not sit in task history.
+                summary = json.dumps(device)
         cursor = connection.execute(
             """UPDATE tasks SET status = ?, patch = ?, summary = ?, checks_passed = ?, error = ?, updated_at = ?
                WHERE id = ? AND status = 'claimed' AND worker_id = ?""",
@@ -469,6 +526,26 @@ def reject_completion(connection: sqlite3.Connection, task_id: int, worker_id: s
     raise BridgeError(f"task {task_id} is claimed by another worker")
 
 
+def check_pairing_completion(task: dict, claim_secret: str) -> None:
+    """Pairing completions need the per-claim secret and must land before expiry + grace."""
+    expires_at = task["expires_at"]
+    deadline = datetime.fromisoformat(expires_at) + timedelta(seconds=PAIRING_COMPLETION_GRACE_SECONDS) \
+        if expires_at else None
+    if deadline is None or datetime.now(timezone.utc) > deadline:
+        raise BridgeError(f"task {task['id']} is an expired device-pairing job")
+    expected = task["claim_secret_hash"] or ""
+    presented = hash_secret(str(task["id"]), claim_secret) if claim_secret else ""
+    if not expected or not hmac.compare_digest(presented, expected):
+        raise BridgeError("claim_secret does not match this pairing claim")
+
+
+def check_pairing_code(task: dict, pairing_code: str) -> None:
+    stored = task["pairing_code_hash"] or ""
+    salt, _, expected = stored.partition("$")
+    if not expected or not hmac.compare_digest(hash_secret(salt, pairing_code), expected):
+        raise BridgeError("pairing_code does not match this pairing job")
+
+
 def parse_pairing_summary(summary: str) -> dict:
     """Strictly validate a device-pairing completion summary; returns the device record."""
     try:
@@ -477,7 +554,7 @@ def parse_pairing_summary(summary: str) -> dict:
         raise BridgeError("device-pairing summary must be a JSON object") from err
     if not isinstance(payload, dict):
         raise BridgeError("device-pairing summary must be a JSON object")
-    unknown = set(payload) - {"device_id", "name", "token_hash", "capabilities"}
+    unknown = set(payload) - {"device_id", "name", "token_hash", "capabilities", "pairing_code"}
     if unknown:
         raise BridgeError(f"device-pairing summary has unknown fields: {', '.join(sorted(unknown))}")
     device_id = require_device_id(payload.get("device_id", ""))
@@ -491,20 +568,26 @@ def parse_pairing_summary(summary: str) -> dict:
     if (not isinstance(capabilities, list) or len(capabilities) > 64
             or any(not isinstance(item, str) or not item or len(item) > 64 for item in capabilities)):
         raise BridgeError("capabilities must be a list of at most 64 short strings")
-    return {"device_id": device_id, "name": name, "token_hash": token_hash, "capabilities": capabilities}
+    pairing_code = payload.get("pairing_code", "")
+    if not isinstance(pairing_code, str):
+        raise BridgeError("pairing_code must be a string")
+    return {"device_id": device_id, "name": name, "token_hash": token_hash,
+            "capabilities": capabilities, "pairing_code": pairing_code}
 
 
 def register_device(connection: sqlite3.Connection, device: dict, timestamp: str) -> None:
-    """Upsert a paired device; re-pairing replaces the token hash and clears revocation."""
-    connection.execute(
-        """INSERT INTO devices (device_id, name, token_hash, capabilities, paired_at, last_seen_at, revoked)
-           VALUES (?, ?, ?, ?, ?, ?, 0)
-           ON CONFLICT(device_id) DO UPDATE SET name = excluded.name, token_hash = excluded.token_hash,
-               capabilities = excluded.capabilities, paired_at = excluded.paired_at,
-               last_seen_at = excluded.last_seen_at, revoked = 0""",
-        (device["device_id"], device["name"], device["token_hash"],
-         json.dumps(device["capabilities"]), timestamp, timestamp),
-    )
+    """Register a NEW device only. Pairing must never take over or un-revoke an
+    existing device_id; an admin deletes the old record first to re-pair."""
+    try:
+        connection.execute(
+            """INSERT INTO devices (device_id, name, token_hash, capabilities, paired_at, last_seen_at, revoked)
+               VALUES (?, ?, ?, ?, ?, ?, 0)""",
+            (device["device_id"], device["name"], device["token_hash"],
+             json.dumps(device["capabilities"]), timestamp, timestamp),
+        )
+    except sqlite3.IntegrityError as err:
+        raise BridgeError(
+            f"device {device['device_id']} already exists; an admin must delete it before re-pairing") from err
 
 
 def row_to_device(row: sqlite3.Row) -> dict:
@@ -536,6 +619,20 @@ def revoke_device(device_id: str) -> dict:
     return row_to_device(row)
 
 
+def delete_device(device_id: str) -> dict:
+    """Remove a device record entirely; this is the admin re-pair path."""
+    device_id = require_device_id(device_id)
+    with open_db() as connection:
+        row = connection.execute(
+            """SELECT device_id, name, capabilities, paired_at, last_seen_at, revoked
+               FROM devices WHERE device_id = ?""", (device_id,)).fetchone()
+        if row is None:
+            raise BridgeError(f"device {device_id} not found")
+        connection.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
+    log_event("device-deleted", {"id": 0}, device=device_id)
+    return row_to_device(row)
+
+
 def find_device_by_token_hash(token_hash: str) -> dict | None:
     with open_db() as connection:
         row = connection.execute(
@@ -544,8 +641,12 @@ def find_device_by_token_hash(token_hash: str) -> dict | None:
 
 
 def touch_device(device_id: str) -> None:
+    """Record activity, at most one write per minute per device (pollers are chatty)."""
     with open_db() as connection:
-        connection.execute("UPDATE devices SET last_seen_at = ? WHERE device_id = ?", (now_iso(), device_id))
+        connection.execute(
+            """UPDATE devices SET last_seen_at = ?
+               WHERE device_id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)""",
+            (now_iso(), device_id, age_cutoff(60)))
 
 
 def cancel_task(task_id: int, reason: str = "") -> dict:

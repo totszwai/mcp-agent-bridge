@@ -4,15 +4,16 @@ A stdio MCP server that lets agents hand tasks to each other. An architect posts
 
 | Tool | Does |
 | ---- | ---- |
-| `post_task(title, repo?, recipe, base_ref?, created_by?, kind?, target?)` | create a `pending` task, returns `{id, status}`; `kind` is `code` (default), `review`, `device` or `device-pairing`; `target` (device id) is required for `device` and rejected otherwise |
+| `post_task(title, repo?, recipe, base_ref?, created_by?, kind?, target?, pairing_code?)` | create a `pending` task, returns `{id, status}`; `kind` is `code` (default), `review`, `device` or `device-pairing`; `target` (device id) is required for `device` and rejected otherwise; `pairing_code` is required for `device-pairing` and rejected otherwise |
 | `list_tasks(status?, limit?, kind?, target?)` | newest tasks as `{id, title, repo, kind, target, status, worker_id, updated_at, expires_at}` |
 | `get_task(task_id)` | full task, including recipe, patch, summary, checks and timestamps |
-| `claim_task(task_id, worker_id)` | atomically move `pending` to `claimed` |
-| `complete_task(task_id, worker_id, patch?, summary?, checks_passed?, error?)` | store the patch; `completed`, or `failed` if `error` is set or `checks_passed` is false |
+| `claim_task(task_id, worker_id)` | atomically move `pending` to `claimed`; claiming a `device-pairing` job also returns a one-time `claim_secret` |
+| `complete_task(task_id, worker_id, patch?, summary?, checks_passed?, error?, claim_secret?)` | store the patch; `completed`, or `failed` if `error` is set or `checks_passed` is false; `claim_secret` is required to complete a `device-pairing` job |
 | `release_task(task_id, worker_id?, reason?)` | hand a `claimed` task back to `pending` with the same id; if `worker_id` is given it must be the claimer |
 | `cancel_task(task_id, reason?)` | cancel a `pending` or `claimed` task |
 | `list_devices()` | paired devices as `{device_id, name, capabilities, paired_at, last_seen_at, revoked}`; token hashes are never exposed (admin) |
-| `revoke_device(device_id)` | revoke a paired device; its token stops working immediately (admin) |
+| `revoke_device(device_id)` | revoke a paired device; its token stops working immediately and pairing cannot un-revoke it (admin) |
+| `delete_device(device_id)` | delete a device record; the re-pair path, since pairing only creates new devices (admin) |
 
 Only the worker that claimed a task can complete it. A second claim of the same task is rejected.
 
@@ -39,26 +40,37 @@ by an agent. The device polls the bridge; the bridge never connects to it.
   The action vocabulary is the device client's contract, not the bridge's;
   the bridge only routes by `target` and records the result.
 - A `device-pairing` task pairs a new device. It needs no `target` or `repo`
-  (pairing creates the identity) and **expires 5 minutes after creation**:
-  expired jobs are not listed as pending and cannot be claimed.
+  (pairing creates the identity), **expires 5 minutes after creation**
+  (expired jobs are not listed as pending, cannot be claimed, and cannot be
+  completed more than 120 seconds after expiry), and requires a
+  `pairing_code`: 4-12 alphanumeric characters, 6 digits recommended. Only a
+  salted hash of the code is stored; it is never returned by any tool and
+  must not be put in `recipe`.
 
 Pairing flow:
 
-1. An admin posts `post_task(kind="device-pairing", title=..., recipe=...)`.
-2. The unpaired device, with no token, lists pending `device-pairing` jobs,
-   claims one, and prompts its user to confirm pairing.
+1. An admin posts `post_task(kind="device-pairing", title=..., recipe=...,
+   pairing_code="123456")` and gives the code to the device user out-of-band.
+2. The unpaired device, with no token, lists pending `device-pairing` jobs
+   and claims one. The claim response — and only that response — contains a
+   one-time `claim_secret`; a claimed pairing job is not readable
+   anonymously. The device prompts its user to confirm pairing and type
+   the code.
 3. On confirm, the device generates its own token, keeps the raw token, and
-   completes the job with `summary` as JSON:
-   `{"device_id": "lg-gpad", "name": "LG G Pad", "token_hash": "<sha256 hex of the token>", "capabilities": ["install", "launch", "close"]}`.
-   The bridge validates this strictly (device id slug, 64 lowercase hex
-   `token_hash`, capability strings, no extra fields) and registers the
-   device. An invalid payload rejects the completion and registers nothing;
-   completing with `error` set (user declined) also registers nothing.
-   Re-pairing the same `device_id` replaces the token hash and clears
-   revocation.
+   completes the job with `claim_secret` set and `summary` as JSON:
+   `{"device_id": "lg-gpad", "name": "LG G Pad", "token_hash": "<sha256 hex of the token>", "capabilities": ["install", "launch", "close"], "pairing_code": "123456"}`.
+   The bridge checks the claim secret, expiry, and code, validates the
+   payload strictly (device id slug, 64 lowercase hex `token_hash`,
+   capability strings, no extra fields), scrubs the typed code from the
+   stored summary, and registers the device. Any failure rejects the
+   completion and registers nothing; completing with `error` set (user
+   declined) also registers nothing. Pairing only creates **new** devices:
+   an existing `device_id` is rejected, so pairing can never take over or
+   un-revoke a device.
 4. The device then polls with `Authorization: Bearer <raw token>`. Only the
-   hash is stored server-side. `revoke_device` kills a token immediately;
-   the device can pair again through a new pairing job.
+   hash is stored server-side. `revoke_device` kills a token immediately.
+   To re-pair the same `device_id`, an admin first calls `delete_device`,
+   then posts a new pairing job.
 
 ### Auth scopes
 
@@ -70,17 +82,18 @@ device can pair. Three scopes:
 | --- | --- |
 | Admin bearer token (`MCP_AGENT_BRIDGE_ADMIN_TOKEN`), or stdio | everything |
 | Device bearer token (sha256 matches a paired, non-revoked device) | `list_tasks(kind="device", target=<own id>)`; claim/get/complete `device` tasks targeted at itself, with `worker_id` equal to its device id |
-| No/unknown token | list pending `device-pairing` jobs; claim, get and complete a `device-pairing` job. Nothing else |
+| No/unknown token | list pending `device-pairing` jobs; get a pending pairing job; claim one (receiving its `claim_secret`) and complete it with that secret. Nothing else |
 
 A device token can never post tasks or see code/review work, so a leaked
 device token cannot make a device do anything; at worst it can steal or
 fake-complete that device's own tasks, and it is revocable. Stdio callers are
 admin because stdio is trusted local transport: whoever spawned the server
 (for example an aggregator that already authenticated the HTTP caller) is
-the boundary. Note the pairing window is the trust moment: anyone who can
-reach the HTTP port during those 5 minutes could claim the job first and
-register a device id, so verify the result with `list_devices` before
-posting device tasks, and keep the port on a trusted network.
+the boundary. The pairing code is what makes the 5-minute window safe on a
+LAN: claiming a pairing job first is useless without the code the user
+types on the real device, and an existing `device_id` cannot be taken over
+or un-revoked through pairing. Still verify the result with `list_devices`
+before posting device tasks, and keep the port on a trusted network.
 
 ### HTTP transport
 
